@@ -164,8 +164,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
         if (isSleeping) {
             color = COLOR_SLEEPING;
-            description = "***Server is sleeping*** (`0/20`)\n\n"
-                    + "*Next update:* `Every 1 minute.`";
+            description = "***Server is sleeping*** (`0/20`)";
         } else {
             color = COLOR_ONLINE;
             String playersList = onlineNames.stream()
@@ -174,8 +173,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
             description = "***Online Players:*** `" + online + "/10000`\n"
                     + "__*Who is:*__\n"
-                    + playersList + "\n\n"
-                    + "*Next update:* `Every 1 minute.`";
+                    + playersList;
         }
 
         String json = "{\"embeds\":[{"
