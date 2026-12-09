@@ -2,3 +2,12 @@ name: ServerActivityPlugin
 version: 1.0
 main: com.example.serveractivity.ServerActivityPlugin
 api-version: '1.21'
+commands:
+  activity:
+    description: Reload ServerActivityPlugin configuration
+    usage: /<command> reload
+    permission: serveractivity.reload
+permissions:
+  serveractivity.reload:
+    description: Allows reloading ServerActivityPlugin
+    default: op
