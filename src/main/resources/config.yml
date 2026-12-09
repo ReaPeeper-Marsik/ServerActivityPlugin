@@ -19,8 +19,9 @@ server-ip: ""
 info-card:
   enabled: true
   show-version: true
-  show-peak: true
-  show-performance: true   # TPS and RAM
+  show-peak: true            # Peak today
+  show-all-time-peak: true   # All-time peak
+  show-performance: true     # TPS and RAM
 
 # Banner images shown inside the main Discord embed.
 # Direct http(s) link to an image (16:9 recommended). Leave "" to disable.
