@@ -68,6 +68,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     private static final long JOIN_QUIT_DEBOUNCE_TICKS = 40L; // 2s: gives vanish plugins time to hide a joining player
     private static final int MAX_LIST_CHARS = 3500;           // embed description limit is 4096
     private static final int MAX_IMAGE_URL_LENGTH = 2048;
+    private static final int MAX_SERVER_IP_LENGTH = 100;
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(10);
     private static final Duration SHUTDOWN_TIMEOUT = Duration.ofSeconds(2);
     private static final long SHUTDOWN_BUDGET_MILLIS = 3500L; // total time onDisable() may block the main thread
@@ -76,6 +77,8 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     private static final Pattern WEBHOOK_PATTERN = Pattern.compile(
             "^https://(?:(?:ptb|canary)\\.)?(?:discord|discordapp)\\.com/api(?:/v\\d+)?/webhooks/\\d+/[A-Za-z0-9._-]+/?(?:\\?.*)?$");
     private static final Pattern DIGITS = Pattern.compile("\\d+");
+    // host or IPv4, optional :port. Letters, digits, dots and hyphens only -> safe to put into the card.
+    private static final Pattern SERVER_IP_PATTERN = Pattern.compile("^[A-Za-z0-9][A-Za-z0-9.-]*(?::\\d{1,5})?$");
 
     private HttpClient httpClient;
     private volatile ScheduledThreadPoolExecutor worker;
@@ -99,6 +102,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     private volatile String onlineBannerUrl = "";        // empty = no banner
     private volatile String offlineBannerUrl = "";       // empty = no banner
     private volatile String rejectedBanner = null;       // banner URL Discord refused (cleared on reload)
+    private volatile String serverIp = "";               // empty = no "Server IP" line
 
     // ------------------------------------------------------------------ lifecycle
 
@@ -224,8 +228,8 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     }
 
     /**
-     * Reads the offline texts and banner URLs from config.yml (main thread only).
-     * Missing, empty or invalid banner = no banner (old configs without a "banners" section keep working as before).
+     * Reads the offline texts, banner URLs and server IP from config.yml (main thread only).
+     * Missing, empty or invalid banner / IP = not shown (old configs without these keys keep working as before).
      */
     private void loadTextsAndBanners() {
         String text = getConfig().getString("offline-text", "");
@@ -236,6 +240,8 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         this.onlineBannerUrl = readBanner("banners.online");
         this.offlineBannerUrl = readBanner("banners.offline");
         this.rejectedBanner = null; // give banners another chance after a reload
+
+        this.serverIp = readServerIp();
     }
 
     private String readBanner(String path) {
@@ -247,6 +253,19 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         if (!isValidImageUrl(value)) {
             getLogger().warning("Ignoring '" + path + "': expected an http(s) image URL of at most "
                     + MAX_IMAGE_URL_LENGTH + " characters.");
+            return "";
+        }
+        return value;
+    }
+
+    private String readServerIp() {
+        String value = getConfig().getString("server-ip", "");
+        value = value == null ? "" : value.trim();
+        if (value.isEmpty()) {
+            return "";
+        }
+        if (!isValidServerIp(value)) {
+            getLogger().warning("Ignoring 'server-ip': expected a host name or IPv4 address with an optional :port.");
             return "";
         }
         return value;
@@ -333,6 +352,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             scheduleHeartbeat();
             sender.sendMessage("\u00a77Banners: online " + onOff(this.onlineBannerUrl)
                     + ", offline " + onOff(this.offlineBannerUrl) + ".");
+            sender.sendMessage("\u00a77Server IP: " + (this.serverIp.isEmpty() ? "not set" : this.serverIp) + ".");
             if (isValidWebhookUrl(this.webhookUrl)) {
                 tickStatus(true);
                 sender.sendMessage("\u00a7aConfig reloaded, status card update queued.");
@@ -340,6 +360,10 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
                 sender.sendMessage("\u00a7eConfig reloaded, but webhook-url is empty or invalid. Updates are paused.");
             }
             return true;
+        }
+
+        if (args.length >= 1 && args[0].equalsIgnoreCase("ip")) {
+            return handleIpCommand(sender, label, args);
         }
 
         if (args.length == 1 && args[0].equalsIgnoreCase("clear")) {
@@ -374,8 +398,52 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             return true;
         }
 
-        sender.sendMessage("\u00a7eUsage: /" + label + " <update|reload|clear|load <webhook>>");
+        sender.sendMessage("\u00a7eUsage: /" + label + " <update|reload|clear|ip <address|clear>|load <webhook>>");
         return true;
+    }
+
+    /** /activity ip            -> show the current address
+     *  /activity ip <address>  -> save it and show it in the card
+     *  /activity ip clear      -> remove it from the card */
+    private boolean handleIpCommand(CommandSender sender, String label, String[] args) {
+        if (args.length == 1) {
+            sender.sendMessage(this.serverIp.isEmpty()
+                    ? "\u00a7eServer IP is not set. Usage: /" + label + " ip <address>"
+                    : "\u00a7aServer IP: \u00a7f" + this.serverIp);
+            return true;
+        }
+        if (args.length != 2) {
+            sender.sendMessage("\u00a7eUsage: /" + label + " ip <address|clear>");
+            return true;
+        }
+
+        String value = args[1].trim();
+        if (value.equalsIgnoreCase("clear") || value.equalsIgnoreCase("off")) {
+            getConfig().set("server-ip", "");
+            saveConfig();
+            this.serverIp = "";
+            refreshCardAfterIpChange();
+            sender.sendMessage("\u00a7eServer IP removed from the status card.");
+            return true;
+        }
+
+        if (!isValidServerIp(value)) {
+            sender.sendMessage("\u00a7cInvalid address. Use a host name or IPv4 address with an optional port, e.g. play.example.com or 1.2.3.4:25565");
+            return true;
+        }
+
+        getConfig().set("server-ip", value);
+        saveConfig();
+        this.serverIp = value;
+        refreshCardAfterIpChange();
+        sender.sendMessage("\u00a7aServer IP saved: \u00a7f" + value);
+        return true;
+    }
+
+    private void refreshCardAfterIpChange() {
+        if (isValidWebhookUrl(this.webhookUrl)) {
+            tickStatus(true);
+        }
     }
 
     @Override
@@ -385,12 +453,18 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         }
         if (args.length == 1) {
             String prefix = args[0].toLowerCase(Locale.ROOT);
-            return List.of("update", "reload", "clear", "load").stream()
+            return List.of("update", "reload", "clear", "ip", "load").stream()
                     .filter(s -> s.startsWith(prefix))
                     .collect(Collectors.toList());
         }
         if (args.length == 2 && args[0].equalsIgnoreCase("load")) {
             return List.of("<webhook>");
+        }
+        if (args.length == 2 && args[0].equalsIgnoreCase("ip")) {
+            String prefix = args[1].toLowerCase(Locale.ROOT);
+            return List.of("clear", "<address>").stream()
+                    .filter(s -> s.startsWith(prefix))
+                    .collect(Collectors.toList());
         }
         return List.of();
     }
@@ -666,6 +740,26 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         }
     }
 
+    /** Host name or IPv4 with an optional :port (1-65535). Only characters that are safe inside the card. */
+    private static boolean isValidServerIp(String value) {
+        if (value == null || value.isEmpty() || value.length() > MAX_SERVER_IP_LENGTH) {
+            return false;
+        }
+        if (!SERVER_IP_PATTERN.matcher(value).matches()) {
+            return false;
+        }
+        int colon = value.lastIndexOf(':');
+        if (colon >= 0) {
+            try {
+                int port = Integer.parseInt(value.substring(colon + 1));
+                return port >= 1 && port <= 65535;
+            } catch (NumberFormatException e) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /** Splits "base?query" into {base without trailing slash, query without '?'}. */
     private static String[] splitUrl(String url) {
         int q = url.indexOf('?');
@@ -694,15 +788,19 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         String description;
         int color;
         final String bannerUrl = bannerFor(status);
+        final String ip = this.serverIp;
+        final String ipLine = ip.isEmpty() ? "" : "***Server IP:*** `" + ip + "`\n";
 
         if (!status.online) {
             color = COLOR_OFFLINE;
             description = "***" + this.offlineText + "*** (`0/" + status.maxPlayers + "`)\n"
+                    + ipLine
                     + "*Updated:* <t:" + epochSec + ":R>\n\n"
                     + "> *" + this.offlineNote + "*";
         } else if (status.names.isEmpty()) {
             color = COLOR_ONLINE;
             description = "***Server is online*** (`0/" + status.maxPlayers + "`)\n"
+                    + ipLine
                     + "*Updated:* <t:" + epochSec + ":R>";
         } else {
             color = COLOR_ONLINE;
@@ -720,6 +818,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
                 list.append("*...and ").append(status.names.size() - shown).append(" more*\n");
             }
             description = "***Online Players:*** `" + status.names.size() + "/" + status.maxPlayers + "`\n"
+                    + ipLine
                     + "__*Who is:*__\n"
                     + list
                     + "*Updated:* <t:" + epochSec + ":R>";
