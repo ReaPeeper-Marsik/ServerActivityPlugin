@@ -49,7 +49,7 @@ import org.bukkit.scheduler.BukkitTask;
 /**
  * Keeps TWO Discord messages (same webhook, same channel) up to date:
  *  - STATUS: online/offline, players, banner
- *  - INFO:   server IP, version, peak players today, TPS and RAM
+ *  - INFO:   server IP, version, peak players (today / all-time), TPS and RAM
  *
  * Threading model:
  *  - Main thread: reads Bukkit state, builds immutable snapshots, hands them to the worker.
@@ -110,7 +110,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     private volatile String statusMessageId = null;      // written by worker (and by main after worker stopped)
     private volatile String infoMessageId = null;        // written by worker (and by main after worker stopped)
     private volatile Status latest = null;               // last status to show
-    private volatile Info latestInfo = null;             // last info snapshot (TPS, peak)
+    private volatile Info latestInfo = null;             // last info snapshot (TPS, peaks)
     private volatile long notBefore = 0L;                // rate-limit / backoff deadline (epoch millis)
     private volatile int failures = 0;
     private final AtomicBoolean dirtyStatus = new AtomicBoolean(false);
@@ -126,9 +126,11 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     private volatile boolean infoEnabled = true;
     private volatile boolean showVersion = true;
     private volatile boolean showPeak = true;
+    private volatile boolean showAllTimePeak = true;
     private volatile boolean showPerformance = true;
     private volatile String versionText = "";
     private volatile int peakToday = 0;
+    private volatile int peakAllTime = 0;
 
     // ------------------------------------------------------------------ lifecycle
 
@@ -210,7 +212,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         if (this.httpClient != null && isValidWebhookUrl(this.webhookUrl)) {
             deliverStatus(new Status(false, Bukkit.getMaxPlayers(), List.of()), SHUTDOWN_TIMEOUT, deadline);
             if (this.infoEnabled) {
-                deliverInfo(new Info(Double.NaN, this.peakToday), false, SHUTDOWN_TIMEOUT, deadline);
+                deliverInfo(new Info(Double.NaN, this.peakToday, this.peakAllTime), false, SHUTDOWN_TIMEOUT, deadline);
             }
         }
 
@@ -281,6 +283,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         this.infoEnabled = getConfig().getBoolean("info-card.enabled", true);
         this.showVersion = getConfig().getBoolean("info-card.show-version", true);
         this.showPeak = getConfig().getBoolean("info-card.show-peak", true);
+        this.showAllTimePeak = getConfig().getBoolean("info-card.show-all-time-peak", true);
         this.showPerformance = getConfig().getBoolean("info-card.show-performance", true);
 
         loadZone();
@@ -332,7 +335,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         return bannerUrl.isEmpty() ? "off" : "on";
     }
 
-    // ------------------------------------------------------------------ version / TPS / RAM / peak
+    // ------------------------------------------------------------------ version / TPS / RAM / peaks
 
     /** "Paper 26.3": server name + Minecraft version taken from the Bukkit API version string. */
     private static String detectVersion() {
@@ -374,18 +377,33 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         return getDataFolder().toPath().resolve("peak.txt");
     }
 
-    /** Loads today's peak from peak.txt ("yyyy-MM-dd count"). A file from another day is ignored. */
+    /**
+     * Loads the peaks from peak.txt ("yyyy-MM-dd today allTime").
+     * Older files without the all-time value ("yyyy-MM-dd today") are accepted: that day's peak becomes the start value.
+     * A "today" value saved on another day is ignored, the all-time record is always kept.
+     */
     private void loadPeak() {
         this.peakDate = LocalDate.now(this.zone);
         this.peakToday = 0;
+        this.peakAllTime = 0;
         try {
             Path file = peakFile();
             if (!Files.isRegularFile(file)) {
                 return;
             }
             String[] parts = Files.readString(file, StandardCharsets.UTF_8).trim().split("\\s+");
-            if (parts.length == 2 && LocalDate.parse(parts[0]).equals(this.peakDate)) {
-                this.peakToday = Math.max(0, Integer.parseInt(parts[1]));
+            if (parts.length < 2) {
+                return;
+            }
+            LocalDate savedDate = LocalDate.parse(parts[0]);
+            int savedToday = Math.max(0, Integer.parseInt(parts[1]));
+            int savedAllTime = savedToday;
+            if (parts.length >= 3) {
+                savedAllTime = Math.max(savedToday, Math.max(0, Integer.parseInt(parts[2])));
+            }
+            this.peakAllTime = savedAllTime;
+            if (savedDate.equals(this.peakDate)) {
+                this.peakToday = savedToday;
             }
         } catch (IOException | RuntimeException e) {
             getLogger().warning("Could not read peak.txt, starting from 0: " + e);
@@ -404,10 +422,16 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             this.peakToday = visiblePlayers;
             changed = true;
         }
+        if (visiblePlayers > this.peakAllTime) {
+            this.peakAllTime = visiblePlayers;
+            changed = true;
+        }
         if (changed) {
             try {
                 getDataFolder().mkdirs();
-                Files.writeString(peakFile(), this.peakDate + " " + this.peakToday, StandardCharsets.UTF_8);
+                Files.writeString(peakFile(),
+                        this.peakDate + " " + this.peakToday + " " + this.peakAllTime,
+                        StandardCharsets.UTF_8);
             } catch (IOException e) {
                 getLogger().warning("Could not save peak.txt: " + e);
             }
@@ -660,9 +684,9 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
         if (this.infoEnabled) {
             // TPS changes constantly, so it is only stored here and sent with the next update/heartbeat.
-            this.latestInfo = new Info(readTps(), this.peakToday);
-            String infoKey = this.peakToday + "|" + this.serverIp + "|" + this.versionText + "|"
-                    + this.showVersion + this.showPeak + this.showPerformance;
+            this.latestInfo = new Info(readTps(), this.peakToday, this.peakAllTime);
+            String infoKey = this.peakToday + "|" + this.peakAllTime + "|" + this.serverIp + "|" + this.versionText + "|"
+                    + this.showVersion + this.showPeak + this.showAllTimePeak + this.showPerformance;
             if (force || !infoKey.equals(this.lastInfoKey)) {
                 this.lastInfoKey = infoKey;
                 this.dirtyInfo.set(true);
@@ -1060,6 +1084,9 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         if (this.showPeak) {
             d.append("***Peak today:*** `").append(info.peak).append("`\n");
         }
+        if (this.showAllTimePeak) {
+            d.append("***All-time peak:*** `").append(info.allTimePeak).append("`\n");
+        }
         if (this.showPerformance) {
             if (online) {
                 d.append("***TPS:*** `").append(formatTps(info.tps)).append("`  ")
@@ -1198,12 +1225,14 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     }
 
     private static final class Info {
-        final double tps; // NaN = unknown
-        final int peak;
+        final double tps;      // NaN = unknown
+        final int peak;        // peak today
+        final int allTimePeak; // all-time record
 
-        Info(double tps, int peak) {
+        Info(double tps, int peak, int allTimePeak) {
             this.tps = tps;
             this.peak = peak;
+            this.allTimePeak = allTimePeak;
         }
     }
 }
