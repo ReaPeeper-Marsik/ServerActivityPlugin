@@ -26,7 +26,6 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
     private static final int COLOR_ONLINE = 0x2ECC71;
     private static final int COLOR_SLEEPING = 0x5865F2;
-    private static final int COLOR_OFFLINE = 0xE74C3C;
     private static final Pattern MESSAGE_ID_PATTERN = Pattern.compile("\"id\"\\s*:\\s*\"(\\d+)\"");
 
     private HttpClient httpClient;
@@ -62,7 +61,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     @Override
     public void onDisable() {
         cancelTasks();
-        sendLifecycleCardSync("OFFLINE");
+        sendLifecycleCardSync("SLEEPING_HIBERNATION");
     }
 
     private void cancelTasks() {
@@ -167,8 +166,8 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         int maxPlayers = Bukkit.getMaxPlayers();
         String description = "ONLINE".equals(state)
                 ? "***Server is online*** (`0/" + maxPlayers + "`)"
-                : "***Server went offline*** (`0/" + maxPlayers + "`)";
-        int color = "ONLINE".equals(state) ? COLOR_ONLINE : COLOR_OFFLINE;
+                : "***Server is sleeping (Hibernation)*** (`0/" + maxPlayers + "`)";
+        int color = "ONLINE".equals(state) ? COLOR_ONLINE : COLOR_SLEEPING;
 
         String json = buildEmbedJson("**Server Activity**", description, color);
         upsertWebhookMessageAsync(url, json);
@@ -185,8 +184,8 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         this.lastSnapshot = state;
 
         int maxPlayers = Bukkit.getMaxPlayers();
-        String description = "***Server went offline*** (`0/" + maxPlayers + "`)";
-        String json = buildEmbedJson("**Server Activity**", description, COLOR_OFFLINE);
+        String description = "***Server is sleeping (Hibernation)*** (`0/" + maxPlayers + "`)";
+        String json = buildEmbedJson("**Server Activity**", description, COLOR_SLEEPING);
         upsertWebhookMessageSync(url, json);
     }
 
