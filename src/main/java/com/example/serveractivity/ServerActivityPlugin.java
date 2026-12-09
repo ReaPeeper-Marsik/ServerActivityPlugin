@@ -194,7 +194,9 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         }
         this.lastSnapshot = snapshot;
 
-        String description = "***Server is offline***\n*Попробуйте зайти — данные могут быть неточными.*";
+        int maxPlayers = Bukkit.getMaxPlayers();
+        String description = "***Server is offline*** (`0/" + maxPlayers + "`)\n\n"
+                + "> *Try joining — status data may be inaccurate.*";
         String json = buildEmbedJson("**Server Activity**", description, COLOR_OFFLINE);
         upsertWebhookMessageSync(url, json);
     }
