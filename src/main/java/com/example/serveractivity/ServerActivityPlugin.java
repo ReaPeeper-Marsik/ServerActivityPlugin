@@ -5,6 +5,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.util.List;
 import java.util.stream.Collectors;
 import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
@@ -15,12 +16,12 @@ public class ServerActivityPlugin extends JavaPlugin {
 
     private HttpClient httpClient;
     private BukkitTask task;
-    private Boolean lastWasSleeping = null;
+    private String lastSnapshot = null;
 
     @Override
     public void onEnable() {
         saveDefaultConfig();
-        this.lastWasSleeping = null;
+        this.lastSnapshot = null;
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(5))
                 .build();
@@ -44,13 +45,22 @@ public class ServerActivityPlugin extends JavaPlugin {
             return;
         }
 
-        int online = Bukkit.getOnlinePlayers().size();
+        List<String> onlineNames = Bukkit.getOnlinePlayers().stream()
+                .map(Player::getName)
+                .sorted()
+                .collect(Collectors.toList());
+
+        int online = onlineNames.size();
         boolean isSleeping = (online == 0);
 
-        if (isSleeping && Boolean.TRUE.equals(this.lastWasSleeping)) {
+        // Формируем слепок текущего состояния (либо SLEEPING, либо список ников)
+        String snapshot = isSleeping ? "SLEEPING" : String.join(",", onlineNames);
+
+        // Если состояние и список игроков не менялись с прошлого раза — не спамим
+        if (snapshot.equals(this.lastSnapshot)) {
             return;
         }
-        this.lastWasSleeping = isSleeping;
+        this.lastSnapshot = snapshot;
 
         String content;
         if (isSleeping) {
@@ -58,8 +68,7 @@ public class ServerActivityPlugin extends JavaPlugin {
                     + "***Server is sleeping*** (`0/20`)\n\n"
                     + "*Next update:* `Every 1 minute.`";
         } else {
-            String playersList = Bukkit.getOnlinePlayers().stream()
-                    .map(Player::getName)
+            String playersList = onlineNames.stream()
                     .map(name -> "`" + name + "`")
                     .collect(Collectors.joining("\n"));
 
