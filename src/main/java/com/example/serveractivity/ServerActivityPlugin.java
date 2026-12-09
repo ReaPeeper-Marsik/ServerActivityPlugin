@@ -44,15 +44,18 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         saveDefaultConfig();
         getConfig().addDefault("webhook-url", "");
         getConfig().addDefault("last-message-id", "");
+        getConfig().addDefault("last-state", "");
         getConfig().addDefault("interval-seconds", 60);
         getConfig().options().copyDefaults(true);
         saveConfig();
 
-        this.lastSnapshot = null;
         this.lastMessageId = getConfig().getString("last-message-id", "").trim();
         if (this.lastMessageId.isEmpty()) {
             this.lastMessageId = null;
         }
+
+        String savedState = getConfig().getString("last-state", "").trim();
+        this.lastSnapshot = savedState.isEmpty() ? null : savedState;
 
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(3))
@@ -147,6 +150,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
         if (args.length == 1 && args[0].equalsIgnoreCase("update")) {
             this.lastSnapshot = null;
+            persistState("");
             tickStatus();
             sender.sendMessage("§aServer status card updated.");
             return true;
@@ -155,6 +159,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         if (args.length == 1 && args[0].equalsIgnoreCase("reload")) {
             getConfig().set("webhook-url", "");
             getConfig().set("last-message-id", "");
+            getConfig().set("last-state", "");
             saveConfig();
             this.lastSnapshot = null;
             this.lastMessageId = null;
@@ -170,6 +175,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             }
             getConfig().set("webhook-url", newUrl);
             getConfig().set("last-message-id", "");
+            getConfig().set("last-state", "");
             saveConfig();
             this.lastSnapshot = null;
             this.lastMessageId = null;
@@ -245,6 +251,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             return;
         }
         this.lastSnapshot = snapshot;
+        persistState(snapshot);
 
         long epochSec = Instant.now().getEpochSecond();
         String title = "**Server Activity**";
@@ -305,7 +312,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
                         }
                         if (resp.statusCode() == 404) {
                             this.lastMessageId = null;
-                            saveMessageId("");
+                            persistMessageId("");
                             createWebhookMessageAsync(webhookUrl, json);
                         }
                     })
@@ -337,7 +344,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
                         String id = extractMessageId(resp.body());
                         if (id != null && !id.isEmpty()) {
                             this.lastMessageId = id;
-                            saveMessageId(id);
+                            persistMessageId(id);
                         }
                     }
                 })
@@ -373,16 +380,20 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         }
     }
 
-    private void saveMessageId(String id) {
+    private void persistMessageId(String id) {
         if (this.shuttingDown || !isEnabled()) {
             return;
         }
-        Bukkit.getScheduler().runTask(this, () -> {
-            if (!this.shuttingDown && isEnabled()) {
-                getConfig().set("last-message-id", id);
-                saveConfig();
-            }
-        });
+        getConfig().set("last-message-id", id);
+        saveConfig();
+    }
+
+    private void persistState(String state) {
+        if (this.shuttingDown || !isEnabled()) {
+            return;
+        }
+        getConfig().set("last-state", state);
+        saveConfig();
     }
 
     private String extractMessageId(String responseBody) {
