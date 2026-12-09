@@ -5,7 +5,7 @@ api-version: '26.3'
 commands:
   activity:
     description: Manage the Discord status card
-    usage: /activity <update|reload|clear|load <webhook>>
+    usage: /activity <update|reload|clear|ip <address|clear>|load <webhook>>
     permission: serveractivity.admin
 permissions:
   serveractivity.admin:
