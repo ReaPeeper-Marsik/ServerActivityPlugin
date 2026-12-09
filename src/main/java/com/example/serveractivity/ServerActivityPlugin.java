@@ -64,6 +64,10 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     private static final String DEFAULT_OFFLINE_TEXT = "Server is sleeping or offline";
     private static final String DEFAULT_OFFLINE_NOTE =
             "Join the server to wake it up. Status data may be inaccurate.";
+    private static final String DEFAULT_ONLINE_BANNER =
+            "https://i.postimg.cc/xd6rmjJF/Server-Is-Online.jpg";
+    private static final String DEFAULT_OFFLINE_BANNER =
+            "https://i.postimg.cc/SKg09QYJ/Server-Is-Offline.jpg";
 
     private static final long JOIN_QUIT_DEBOUNCE_TICKS = 40L; // 2s: gives vanish plugins time to hide a joining player
     private static final int MAX_LIST_CHARS = 3500;           // embed description limit is 4096
@@ -93,6 +97,8 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
     private volatile String offlineText = DEFAULT_OFFLINE_TEXT;
     private volatile String offlineNote = DEFAULT_OFFLINE_NOTE;
+    private volatile String onlineBannerUrl = DEFAULT_ONLINE_BANNER;
+    private volatile String offlineBannerUrl = DEFAULT_OFFLINE_BANNER;
 
     // ------------------------------------------------------------------ lifecycle
 
@@ -106,7 +112,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         this.dirty.set(false);
 
         saveDefaultConfig();
-        loadTexts();
+        loadTextsAndBanners();
 
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(5))
@@ -210,12 +216,17 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         }
     }
 
-    /** Reads the offline card texts from config.yml (main thread only). Falls back to English defaults. */
-    private void loadTexts() {
+    /** Reads the offline texts and banner URLs from config.yml (main thread only). */
+    private void loadTextsAndBanners() {
         String text = getConfig().getString("offline-text", "");
         String note = getConfig().getString("offline-note", "");
         this.offlineText = (text == null || text.isBlank()) ? DEFAULT_OFFLINE_TEXT : text.trim();
         this.offlineNote = (note == null || note.isBlank()) ? DEFAULT_OFFLINE_NOTE : note.trim();
+
+        String onlineImg = getConfig().getString("banners.online", DEFAULT_ONLINE_BANNER);
+        String offlineImg = getConfig().getString("banners.offline", DEFAULT_OFFLINE_BANNER);
+        this.onlineBannerUrl = onlineImg == null ? "" : onlineImg.trim();
+        this.offlineBannerUrl = offlineImg == null ? "" : offlineImg.trim();
     }
 
     // ------------------------------------------------------------------ events
@@ -289,7 +300,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
         if (args.length == 1 && args[0].equalsIgnoreCase("reload")) {
             reloadConfig();
-            loadTexts();
+            loadTextsAndBanners();
             applyWebhook(readWebhookFromConfig());
             schedulePeriodicTask();
             scheduleHeartbeat();
@@ -563,6 +574,21 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         }
     }
 
+    private static boolean isValidImageUrl(String url) {
+        if (url == null || url.isEmpty()) {
+            return false;
+        }
+        try {
+            URI uri = URI.create(url);
+            String scheme = uri.getScheme();
+            return ("https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme))
+                    && uri.getHost() != null
+                    && !uri.getHost().isEmpty();
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
     /** Splits "base?query" into {base without trailing slash, query without '?'}. */
     private static String[] splitUrl(String url) {
         int q = url.indexOf('?');
@@ -590,18 +616,22 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         long epochSec = Instant.now().getEpochSecond();
         String description;
         int color;
+        String bannerUrl;
 
         if (!status.online) {
             color = COLOR_OFFLINE;
+            bannerUrl = this.offlineBannerUrl;
             description = "***" + this.offlineText + "*** (`0/" + status.maxPlayers + "`)\n"
                     + "*Updated:* <t:" + epochSec + ":R>\n\n"
                     + "> *" + this.offlineNote + "*";
         } else if (status.names.isEmpty()) {
             color = COLOR_ONLINE;
+            bannerUrl = this.onlineBannerUrl;
             description = "***Server is online*** (`0/" + status.maxPlayers + "`)\n"
                     + "*Updated:* <t:" + epochSec + ":R>";
         } else {
             color = COLOR_ONLINE;
+            bannerUrl = this.onlineBannerUrl;
             StringBuilder list = new StringBuilder();
             int shown = 0;
             for (String name : status.names) {
@@ -626,6 +656,12 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         embed.addProperty("description", description);
         embed.addProperty("color", color);
         embed.addProperty("timestamp", Instant.ofEpochSecond(epochSec).toString());
+
+        if (isValidImageUrl(bannerUrl)) {
+            JsonObject image = new JsonObject();
+            image.addProperty("url", bannerUrl);
+            embed.add("image", image);
+        }
 
         JsonArray embeds = new JsonArray();
         embeds.add(embed);
