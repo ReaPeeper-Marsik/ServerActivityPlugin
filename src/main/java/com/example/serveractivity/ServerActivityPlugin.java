@@ -61,6 +61,10 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     private static final String HIDE_PERMISSION = "serveractivity.hide";
     private static final String USER_AGENT = "ServerActivity/1.0 (Bukkit plugin)";
 
+    private static final String DEFAULT_OFFLINE_TEXT = "Server is sleeping or offline";
+    private static final String DEFAULT_OFFLINE_NOTE =
+            "Join the server to wake it up. Status data may be inaccurate.";
+
     private static final long JOIN_QUIT_DEBOUNCE_TICKS = 40L; // 2s: gives vanish plugins time to hide a joining player
     private static final int MAX_LIST_CHARS = 3500;           // embed description limit is 4096
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(10);
@@ -87,6 +91,9 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     private volatile int failures = 0;
     private final AtomicBoolean dirty = new AtomicBoolean(false);
 
+    private volatile String offlineText = DEFAULT_OFFLINE_TEXT;
+    private volatile String offlineNote = DEFAULT_OFFLINE_NOTE;
+
     // ------------------------------------------------------------------ lifecycle
 
     @Override
@@ -99,6 +106,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         this.dirty.set(false);
 
         saveDefaultConfig();
+        loadTexts();
 
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(5))
@@ -202,6 +210,14 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         }
     }
 
+    /** Reads the offline card texts from config.yml (main thread only). Falls back to English defaults. */
+    private void loadTexts() {
+        String text = getConfig().getString("offline-text", "");
+        String note = getConfig().getString("offline-note", "");
+        this.offlineText = (text == null || text.isBlank()) ? DEFAULT_OFFLINE_TEXT : text.trim();
+        this.offlineNote = (note == null || note.isBlank()) ? DEFAULT_OFFLINE_NOTE : note.trim();
+    }
+
     // ------------------------------------------------------------------ events
 
     @EventHandler(priority = EventPriority.MONITOR)
@@ -227,7 +243,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     // ------------------------------------------------------------------ visibility
 
     private boolean isHidden(Player player, Collection<? extends Player> online) {
-        // NOTE: declare serveractivity.hide with "default: false" in plugin.yml, otherwise OPs count as hidden.
+        // NOTE: serveractivity.hide must be declared with "default: false" in plugin.yml, otherwise OPs count as hidden.
         if (player.hasPermission(HIDE_PERMISSION)) {
             return true;
         }
@@ -238,7 +254,6 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             }
         }
         // Heuristic: hidden if at least half of the other online players can't see this player.
-        // (A single viewer using "hide players" does not hide everyone from the card.)
         int viewers = 0;
         int cannotSee = 0;
         for (Player viewer : online) {
@@ -274,6 +289,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
         if (args.length == 1 && args[0].equalsIgnoreCase("reload")) {
             reloadConfig();
+            loadTexts();
             applyWebhook(readWebhookFromConfig());
             schedulePeriodicTask();
             scheduleHeartbeat();
@@ -577,9 +593,9 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
         if (!status.online) {
             color = COLOR_OFFLINE;
-            description = "***Server is offline*** (`0/" + status.maxPlayers + "`)\n"
+            description = "***" + this.offlineText + "*** (`0/" + status.maxPlayers + "`)\n"
                     + "*Updated:* <t:" + epochSec + ":R>\n\n"
-                    + "> *Try joining \u2014 status data may be inaccurate.*";
+                    + "> *" + this.offlineNote + "*";
         } else if (status.names.isEmpty()) {
             color = COLOR_ONLINE;
             description = "***Server is online*** (`0/" + status.maxPlayers + "`)\n"
@@ -629,7 +645,6 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             return null;
         }
         try {
-            // new JsonParser().parse(...) works on every Gson version bundled with Bukkit/Spigot/Paper.
             JsonElement element = new JsonParser().parse(body);
             if (element.isJsonObject()) {
                 JsonElement id = element.getAsJsonObject().get("id"); // top-level id only
