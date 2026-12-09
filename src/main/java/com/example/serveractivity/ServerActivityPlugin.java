@@ -373,6 +373,11 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         return String.format(Locale.ROOT, "%.1f / %.1f GB", used / BYTES_PER_GB, max / BYTES_PER_GB);
     }
 
+    /** "0 players", "1 player", "7 players" - so nobody mistakes a peak for something else. */
+    private static String playersText(int count) {
+        return count + (count == 1 ? " player" : " players");
+    }
+
     private Path peakFile() {
         return getDataFolder().toPath().resolve("peak.txt");
     }
@@ -1082,10 +1087,10 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             d.append("***Version:*** `").append(this.versionText).append("`\n");
         }
         if (this.showPeak) {
-            d.append("***Peak today:*** `").append(info.peak).append("`\n");
+            d.append("***Peak today:*** `").append(playersText(info.peak)).append("`\n");
         }
         if (this.showAllTimePeak) {
-            d.append("***All-time peak:*** `").append(info.allTimePeak).append("`\n");
+            d.append("***All-time peak:*** `").append(playersText(info.allTimePeak)).append("`\n");
         }
         if (this.showPerformance) {
             if (online) {
