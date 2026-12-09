@@ -265,7 +265,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         }
         org.apache.logging.log4j.Logger root = LogManager.getRootLogger();
         if (root instanceof org.apache.logging.log4j.core.Logger coreLogger) {
-            coreLogger.getConfig().getLoggerConfig(coreLogger.getName()).removeFilter(this.logFilter);
+            coreLogger.get().removeFilter(this.logFilter);
         }
         this.logFilter = null;
     }
