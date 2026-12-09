@@ -8,14 +8,26 @@ import java.time.Duration;
 import java.util.List;
 import java.util.stream.Collectors;
 import org.bukkit.Bukkit;
+import org.bukkit.command.Command;
+import org.bukkit.command.CommandExecutor;
+import org.bukkit.command.CommandSender;
+import org.bukkit.command.TabCompleter;
 import org.bukkit.entity.Player;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.Listener;
+import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitTask;
 
-public class ServerActivityPlugin extends JavaPlugin {
+public class ServerActivityPlugin extends JavaPlugin implements Listener, CommandExecutor, TabCompleter {
+
+    private static final int COLOR_ONLINE = 0x2ECC71;   // Зелёный
+    private static final int COLOR_SLEEPING = 0x5865F2; // Мягкий сине-фиолетовый (Discord blurple)
 
     private HttpClient httpClient;
-    private BukkitTask task;
+    private BukkitTask periodicTask;
+    private BukkitTask eventDebounceTask;
     private String lastSnapshot = null;
 
     @Override
@@ -26,17 +38,83 @@ public class ServerActivityPlugin extends JavaPlugin {
                 .connectTimeout(Duration.ofSeconds(5))
                 .build();
 
-        int intervalSeconds = Math.max(15, getConfig().getInt("interval-seconds", 60));
-        long ticks = intervalSeconds * 20L;
+        Bukkit.getPluginManager().registerEvents(this, this);
 
-        this.task = Bukkit.getScheduler().runTaskTimer(this, this::tickStatus, 40L, ticks);
+        if (getCommand("activity") != null) {
+            getCommand("activity").setExecutor(this);
+            getCommand("activity").setTabCompleter(this);
+        }
+
+        schedulePeriodicTask();
     }
 
     @Override
     public void onDisable() {
-        if (this.task != null) {
-            this.task.cancel();
+        cancelTasks();
+    }
+
+    private void cancelTasks() {
+        if (this.periodicTask != null) {
+            this.periodicTask.cancel();
+            this.periodicTask = null;
         }
+        if (this.eventDebounceTask != null) {
+            this.eventDebounceTask.cancel();
+            this.eventDebounceTask = null;
+        }
+    }
+
+    private void schedulePeriodicTask() {
+        if (this.periodicTask != null) {
+            this.periodicTask.cancel();
+        }
+        int intervalSeconds = Math.max(15, getConfig().getInt("interval-seconds", 60));
+        long ticks = intervalSeconds * 20L;
+        this.periodicTask = Bukkit.getScheduler().runTaskTimer(this, this::tickStatus, 40L, ticks);
+    }
+
+    @EventHandler
+    public void onPlayerJoin(PlayerJoinEvent event) {
+        scheduleInstantUpdate();
+    }
+
+    @EventHandler
+    public void onPlayerQuit(PlayerQuitEvent event) {
+        scheduleInstantUpdate();
+    }
+
+    private void scheduleInstantUpdate() {
+        if (this.eventDebounceTask != null) {
+            this.eventDebounceTask.cancel();
+        }
+        // Небольшая задержка 2 сек (40 тиков), чтобы список игроков успел обновиться
+        this.eventDebounceTask = Bukkit.getScheduler().runTaskLater(this, this::tickStatus, 40L);
+    }
+
+    @Override
+    public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+        if (args.length == 1 && args[0].equalsIgnoreCase("reload")) {
+            if (!sender.hasPermission("serveractivity.reload") && !sender.isOp()) {
+                sender.sendMessage("§cУ тебя нет прав для этой команды.");
+                return true;
+            }
+            reloadConfig();
+            this.lastSnapshot = null;
+            schedulePeriodicTask();
+            tickStatus();
+            sender.sendMessage("§aServerActivityPlugin перезагружен, конфиг обновлён.");
+            return true;
+        }
+        sender.sendMessage("§eИспользование: /" + label + " reload");
+        return true;
+    }
+
+    @Override
+    public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
+        if (args.length == 1) {
+            return List.of("reload");
+        }
+        return List.of();
     }
 
     private void tickStatus() {
@@ -53,33 +131,38 @@ public class ServerActivityPlugin extends JavaPlugin {
         int online = onlineNames.size();
         boolean isSleeping = (online == 0);
 
-        // Формируем слепок текущего состояния (либо SLEEPING, либо список ников)
         String snapshot = isSleeping ? "SLEEPING" : String.join(",", onlineNames);
-
-        // Если состояние и список игроков не менялись с прошлого раза — не спамим
         if (snapshot.equals(this.lastSnapshot)) {
             return;
         }
         this.lastSnapshot = snapshot;
 
-        String content;
+        String title = "**Server Activity**";
+        String description;
+        int color;
+
         if (isSleeping) {
-            content = "**Server Activity**\n\n"
-                    + "***Server is sleeping*** (`0/20`)\n\n"
+            color = COLOR_SLEEPING;
+            description = "***Server is sleeping*** (`0/20`)\n\n"
                     + "*Next update:* `Every 1 minute.`";
         } else {
+            color = COLOR_ONLINE;
             String playersList = onlineNames.stream()
                     .map(name -> "`" + name + "`")
                     .collect(Collectors.joining("\n"));
 
-            content = "**Server Activity**\n\n"
-                    + "***Online Players:*** `" + online + "/10000`\n"
+            description = "***Online Players:*** `" + online + "/10000`\n"
                     + "__*Who is:*__\n"
                     + playersList + "\n\n"
                     + "*Next update:* `Every 1 minute.`";
         }
 
-        String json = "{\"content\":\"" + escapeJson(content) + "\"}";
+        String json = "{\"embeds\":[{"
+                + "\"title\":\"" + escapeJson(title) + "\","
+                + "\"description\":\"" + escapeJson(description) + "\","
+                + "\"color\":" + color
+                + "}]}";
+
         sendWebhookAsync(url, json);
     }
 
