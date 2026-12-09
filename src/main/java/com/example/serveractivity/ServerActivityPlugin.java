@@ -64,15 +64,14 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     private static final String DEFAULT_OFFLINE_TEXT = "Server is sleeping or offline";
     private static final String DEFAULT_OFFLINE_NOTE =
             "Join the server to wake it up. Status data may be inaccurate.";
-    private static final String DEFAULT_ONLINE_BANNER =
-            "https://i.postimg.cc/xd6rmjJF/Server-Is-Online.jpg";
-    private static final String DEFAULT_OFFLINE_BANNER =
-            "https://i.postimg.cc/SKg09QYJ/Server-Is-Offline.jpg";
 
     private static final long JOIN_QUIT_DEBOUNCE_TICKS = 40L; // 2s: gives vanish plugins time to hide a joining player
     private static final int MAX_LIST_CHARS = 3500;           // embed description limit is 4096
+    private static final int MAX_IMAGE_URL_LENGTH = 2048;
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(10);
     private static final Duration SHUTDOWN_TIMEOUT = Duration.ofSeconds(2);
+    private static final long SHUTDOWN_BUDGET_MILLIS = 3500L; // total time onDisable() may block the main thread
+    private static final long NO_DEADLINE = Long.MAX_VALUE;
 
     private static final Pattern WEBHOOK_PATTERN = Pattern.compile(
             "^https://(?:(?:ptb|canary)\\.)?(?:discord|discordapp)\\.com/api(?:/v\\d+)?/webhooks/\\d+/[A-Za-z0-9._-]+/?(?:\\?.*)?$");
@@ -97,8 +96,9 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
     private volatile String offlineText = DEFAULT_OFFLINE_TEXT;
     private volatile String offlineNote = DEFAULT_OFFLINE_NOTE;
-    private volatile String onlineBannerUrl = DEFAULT_ONLINE_BANNER;
-    private volatile String offlineBannerUrl = DEFAULT_OFFLINE_BANNER;
+    private volatile String onlineBannerUrl = "";        // empty = no banner
+    private volatile String offlineBannerUrl = "";       // empty = no banner
+    private volatile String rejectedBanner = null;       // banner URL Discord refused (cleared on reload)
 
     // ------------------------------------------------------------------ lifecycle
 
@@ -146,6 +146,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
     @Override
     public void onDisable() {
+        final long deadline = System.currentTimeMillis() + SHUTDOWN_BUDGET_MILLIS;
         this.shuttingDown = true;
         cancelBukkitTasks();
         if (this.heartbeatFuture != null) {
@@ -158,9 +159,9 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         if (w != null) {
             w.shutdown();
             try {
-                if (!w.awaitTermination(1, TimeUnit.SECONDS)) {
+                if (!w.awaitTermination(800, TimeUnit.MILLISECONDS)) {
                     w.shutdownNow(); // interrupts the blocking HttpClient.send
-                    w.awaitTermination(500, TimeUnit.MILLISECONDS);
+                    w.awaitTermination(200, TimeUnit.MILLISECONDS);
                 }
             } catch (InterruptedException e) {
                 w.shutdownNow();
@@ -169,8 +170,14 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         }
 
         // Nobody else sends now, so the offline card is guaranteed to be the last write.
+        // The whole shutdown is limited by SHUTDOWN_BUDGET_MILLIS.
         if (this.httpClient != null && isValidWebhookUrl(this.webhookUrl)) {
-            deliver(new Status(false, Bukkit.getMaxPlayers(), List.of()), SHUTDOWN_TIMEOUT);
+            deliver(new Status(false, Bukkit.getMaxPlayers(), List.of()), SHUTDOWN_TIMEOUT, deadline);
+        }
+
+        // Release the HTTP client's own threads/connections (matters for plugin reloads).
+        if (this.httpClient != null) {
+            this.httpClient.shutdownNow();
         }
     }
 
@@ -216,17 +223,37 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         }
     }
 
-    /** Reads the offline texts and banner URLs from config.yml (main thread only). */
+    /**
+     * Reads the offline texts and banner URLs from config.yml (main thread only).
+     * Missing, empty or invalid banner = no banner (old configs without a "banners" section keep working as before).
+     */
     private void loadTextsAndBanners() {
         String text = getConfig().getString("offline-text", "");
         String note = getConfig().getString("offline-note", "");
         this.offlineText = (text == null || text.isBlank()) ? DEFAULT_OFFLINE_TEXT : text.trim();
         this.offlineNote = (note == null || note.isBlank()) ? DEFAULT_OFFLINE_NOTE : note.trim();
 
-        String onlineImg = getConfig().getString("banners.online", DEFAULT_ONLINE_BANNER);
-        String offlineImg = getConfig().getString("banners.offline", DEFAULT_OFFLINE_BANNER);
-        this.onlineBannerUrl = onlineImg == null ? "" : onlineImg.trim();
-        this.offlineBannerUrl = offlineImg == null ? "" : offlineImg.trim();
+        this.onlineBannerUrl = readBanner("banners.online");
+        this.offlineBannerUrl = readBanner("banners.offline");
+        this.rejectedBanner = null; // give banners another chance after a reload
+    }
+
+    private String readBanner(String path) {
+        String value = getConfig().getString(path, "");
+        value = value == null ? "" : value.trim();
+        if (value.isEmpty()) {
+            return "";
+        }
+        if (!isValidImageUrl(value)) {
+            getLogger().warning("Ignoring '" + path + "': expected an http(s) image URL of at most "
+                    + MAX_IMAGE_URL_LENGTH + " characters.");
+            return "";
+        }
+        return value;
+    }
+
+    private static String onOff(String bannerUrl) {
+        return bannerUrl.isEmpty() ? "off" : "on";
     }
 
     // ------------------------------------------------------------------ events
@@ -304,6 +331,8 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             applyWebhook(readWebhookFromConfig());
             schedulePeriodicTask();
             scheduleHeartbeat();
+            sender.sendMessage("\u00a77Banners: online " + onOff(this.onlineBannerUrl)
+                    + ", offline " + onOff(this.offlineBannerUrl) + ".");
             if (isValidWebhookUrl(this.webhookUrl)) {
                 tickStatus(true);
                 sender.sendMessage("\u00a7aConfig reloaded, status card update queued.");
@@ -455,7 +484,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             if (status == null) {
                 return;
             }
-            long retrySeconds = deliver(status, REQUEST_TIMEOUT);
+            long retrySeconds = deliver(status, REQUEST_TIMEOUT, NO_DEADLINE);
             if (retrySeconds > 0) {
                 this.notBefore = System.currentTimeMillis() + retrySeconds * 1000L;
                 this.dirty.set(true);
@@ -469,8 +498,9 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     /**
      * Sends the status (PATCH existing message, POST if there is none or it was deleted).
      * Blocking. Returns 0 on success (or when there is nothing to do), otherwise seconds to wait before retrying.
+     * deadlineMillis (epoch millis) limits the total time; use NO_DEADLINE for normal updates.
      */
-    private long deliver(Status status, Duration timeout) {
+    private long deliver(Status status, Duration timeout, long deadlineMillis) {
         final String url = this.webhookUrl;
         if (this.httpClient == null || !isValidWebhookUrl(url)) {
             return 0L;
@@ -480,8 +510,12 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         try {
             String id = this.messageId;
             if (id != null && !id.isEmpty()) {
+                Duration patchTimeout = limit(timeout, deadlineMillis);
+                if (patchTimeout == null) {
+                    return 0L; // out of time (shutdown only)
+                }
                 HttpResponse<String> patchResp = this.httpClient.send(
-                        request("PATCH", messageUri(url, id), json, timeout),
+                        request("PATCH", messageUri(url, id), json, patchTimeout),
                         HttpResponse.BodyHandlers.ofString());
                 int code = patchResp.statusCode();
                 if (code >= 200 && code < 300) {
@@ -491,6 +525,9 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
                 if (code == 429) {
                     return rateLimited(patchResp);
                 }
+                if (code == 400 && dropRejectedBanner(status, patchResp.body())) {
+                    return deliver(status, timeout, deadlineMillis); // retry once without the banner
+                }
                 if (code != 404) {
                     return failed("PATCH", code, patchResp.body());
                 }
@@ -499,8 +536,12 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
                 deleteMessageIdFile();
             }
 
+            Duration postTimeout = limit(timeout, deadlineMillis);
+            if (postTimeout == null) {
+                return 0L; // out of time (shutdown only)
+            }
             HttpResponse<String> postResp = this.httpClient.send(
-                    request("POST", createUri(url), json, timeout),
+                    request("POST", createUri(url), json, postTimeout),
                     HttpResponse.BodyHandlers.ofString());
             int code = postResp.statusCode();
             if (code >= 200 && code < 300) {
@@ -517,6 +558,9 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             if (code == 429) {
                 return rateLimited(postResp);
             }
+            if (code == 400 && dropRejectedBanner(status, postResp.body())) {
+                return deliver(status, timeout, deadlineMillis); // retry once without the banner
+            }
             return failed("POST", code, postResp.body());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt(); // only happens while stopping
@@ -525,6 +569,39 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             getLogger().warning("Discord request failed: " + e);
             return backoffSeconds();
         }
+    }
+
+    /** Remaining time for one request, or null when the deadline is (almost) reached. */
+    private static Duration limit(Duration timeout, long deadlineMillis) {
+        if (deadlineMillis == NO_DEADLINE) {
+            return timeout;
+        }
+        long left = deadlineMillis - System.currentTimeMillis();
+        if (left < 250L) {
+            return null;
+        }
+        return Duration.ofMillis(Math.min(timeout.toMillis(), left));
+    }
+
+    /**
+     * If Discord answered 400 and the error mentions the image, stop using this banner until /activity reload,
+     * so a bad banner can never freeze the card. Returns true when the request should be retried without it.
+     */
+    private boolean dropRejectedBanner(Status status, String body) {
+        String banner = bannerFor(status);
+        if (banner.isEmpty() || banner.equals(this.rejectedBanner)) {
+            return false;
+        }
+        if (body == null || !body.contains("image")) {
+            return false;
+        }
+        this.rejectedBanner = banner;
+        getLogger().warning("Discord rejected the banner image, sending the card without it until /activity reload: " + banner);
+        return true;
+    }
+
+    private String bannerFor(Status status) {
+        return status.online ? this.onlineBannerUrl : this.offlineBannerUrl;
     }
 
     private long rateLimited(HttpResponse<String> response) {
@@ -575,7 +652,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     }
 
     private static boolean isValidImageUrl(String url) {
-        if (url == null || url.isEmpty()) {
+        if (url == null || url.isEmpty() || url.length() > MAX_IMAGE_URL_LENGTH) {
             return false;
         }
         try {
@@ -616,22 +693,19 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         long epochSec = Instant.now().getEpochSecond();
         String description;
         int color;
-        String bannerUrl;
+        final String bannerUrl = bannerFor(status);
 
         if (!status.online) {
             color = COLOR_OFFLINE;
-            bannerUrl = this.offlineBannerUrl;
             description = "***" + this.offlineText + "*** (`0/" + status.maxPlayers + "`)\n"
                     + "*Updated:* <t:" + epochSec + ":R>\n\n"
                     + "> *" + this.offlineNote + "*";
         } else if (status.names.isEmpty()) {
             color = COLOR_ONLINE;
-            bannerUrl = this.onlineBannerUrl;
             description = "***Server is online*** (`0/" + status.maxPlayers + "`)\n"
                     + "*Updated:* <t:" + epochSec + ":R>";
         } else {
             color = COLOR_ONLINE;
-            bannerUrl = this.onlineBannerUrl;
             StringBuilder list = new StringBuilder();
             int shown = 0;
             for (String name : status.names) {
@@ -657,7 +731,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         embed.addProperty("color", color);
         embed.addProperty("timestamp", Instant.ofEpochSecond(epochSec).toString());
 
-        if (isValidImageUrl(bannerUrl)) {
+        if (!bannerUrl.isEmpty() && !bannerUrl.equals(this.rejectedBanner)) {
             JsonObject image = new JsonObject();
             image.addProperty("url", bannerUrl);
             embed.add("image", image);
