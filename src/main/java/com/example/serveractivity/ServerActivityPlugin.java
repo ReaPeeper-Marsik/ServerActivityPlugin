@@ -29,8 +29,8 @@ import java.util.stream.Collectors;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Marker;
 import org.apache.logging.log4j.core.Filter;
+import org.apache.logging.log4j.core.Filter.Result;
 import org.apache.logging.log4j.core.LogEvent;
-import org.apache.logging.log4j.core.Logger;
 import org.apache.logging.log4j.core.filter.AbstractFilter;
 import org.apache.logging.log4j.message.Message;
 import org.bukkit.Bukkit;
@@ -233,25 +233,28 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             }
 
             @Override
-            public Result filter(Logger logger, org.apache.logging.log4j.Level level,
+            public Result filter(org.apache.logging.log4j.core.Logger logger,
+                                 org.apache.logging.log4j.Level level,
                                  Marker marker, Message msg, Throwable t) {
                 return msg == null ? Result.NEUTRAL : check(msg.getFormattedMessage());
             }
 
             @Override
-            public Result filter(Logger logger, org.apache.logging.log4j.Level level,
+            public Result filter(org.apache.logging.log4j.core.Logger logger,
+                                 org.apache.logging.log4j.Level level,
                                  Marker marker, String msg, Object... params) {
                 return check(msg);
             }
 
             @Override
-            public Result filter(Logger logger, org.apache.logging.log4j.Level level,
+            public Result filter(org.apache.logging.log4j.core.Logger logger,
+                                 org.apache.logging.log4j.Level level,
                                  Marker marker, Object msg, Throwable t) {
                 return msg == null ? Result.NEUTRAL : check(String.valueOf(msg));
             }
         };
         org.apache.logging.log4j.Logger root = LogManager.getRootLogger();
-        if (root instanceof Logger coreLogger) {
+        if (root instanceof org.apache.logging.log4j.core.Logger coreLogger) {
             coreLogger.addFilter(this.logFilter);
         }
     }
@@ -261,7 +264,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             return;
         }
         org.apache.logging.log4j.Logger root = LogManager.getRootLogger();
-        if (root instanceof Logger coreLogger) {
+        if (root instanceof org.apache.logging.log4j.core.Logger coreLogger) {
             coreLogger.removeFilter(this.logFilter);
         }
         this.logFilter = null;
