@@ -1,17 +1,28 @@
 webhook-url: ""
 interval-seconds: 60
-heartbeat-seconds: 300   # 0 = off, minimum 60
+heartbeat-seconds: 300   # 0 = off, minimum 60. Also refreshes TPS/RAM in the info card.
 
 # Text of the red card shown when the server stops or goes to sleep
 offline-text: "Server is sleeping or offline"
 offline-note: "Join the server to wake it up. Status data may be inaccurate."
 
-# Address shown as "Server IP:" in the card (host or IPv4, optional :port).
-# Set it in-game or from the console with: /activity ip <address>
-# Leave "" to hide the line.
+# Time zone used to reset "Peak today" at midnight, e.g. "Europe/Kyiv" or "UTC".
+# Empty = the server's own time zone.
+timezone: ""
+
+# Address shown as "Server IP:" (host or IPv4, optional :port).
+# Set it with: /activity ip <address>   Leave "" to hide.
+# Shown in the info card, or in the main card when the info card is disabled.
 server-ip: ""
 
-# Banner images shown inside the Discord embed.
+# Second message under the main card (same webhook, same channel).
+info-card:
+  enabled: true
+  show-version: true
+  show-peak: true
+  show-performance: true   # TPS and RAM
+
+# Banner images shown inside the main Discord embed.
 # Direct http(s) link to an image (16:9 recommended). Leave "" to disable.
 banners:
   online: "https://i.postimg.cc/xd6rmjJF/Server-Is-Online.jpg"
