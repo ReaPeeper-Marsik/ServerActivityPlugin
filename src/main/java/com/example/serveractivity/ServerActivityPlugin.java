@@ -38,6 +38,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     private HttpClient httpClient;
     private BukkitTask periodicTask;
     private BukkitTask eventDebounceTask;
+    private BukkitTask retryTask;
     private BukkitTask startupTask;
     private String lastSnapshot = null;
     private String lastMessageId = null;
@@ -103,6 +104,10 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             this.eventDebounceTask.cancel();
             this.eventDebounceTask = null;
         }
+        if (this.retryTask != null) {
+            this.retryTask.cancel();
+            this.retryTask = null;
+        }
     }
 
     private void schedulePeriodicTask() {
@@ -114,21 +119,23 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         this.periodicTask = Bukkit.getScheduler().runTaskTimer(this, this::tickStatus, 100L, ticks);
     }
 
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.MONITOR)
     public void onPlayerJoin(PlayerJoinEvent event) {
         Player player = event.getPlayer();
-        this.joinCount++;
-        this.sessionPlayers.add(player.getUniqueId());
-        if (!isHiddenPlayer(player)) {
-            this.lastActivity = "Joined: `" + player.getName() + "`";
+        if (player != null) {
+            this.joinCount++;
+            this.sessionPlayers.add(player.getUniqueId());
+            if (!isHiddenPlayer(player)) {
+                this.lastActivity = "Joined: `" + player.getName() + "`";
+            }
         }
         scheduleInstantUpdate();
     }
 
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.MONITOR)
     public void onPlayerQuit(PlayerQuitEvent event) {
         Player player = event.getPlayer();
-        if (!isHiddenPlayer(player)) {
+        if (player != null && !isHiddenPlayer(player)) {
             this.lastActivity = "Left: `" + player.getName() + "`";
         }
         scheduleInstantUpdate();
@@ -142,7 +149,14 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         if (this.eventDebounceTask != null) {
             this.eventDebounceTask.cancel();
         }
-        this.eventDebounceTask = Bukkit.getScheduler().runTaskLater(this, this::tickStatus, 20L);
+        this.eventDebounceTask = Bukkit.getScheduler().runTaskLater(this, this::tickStatus, 10L);
+    }
+
+    private void scheduleRetryAfterCooldown() {
+        if (this.retryTask != null) {
+            this.retryTask.cancel();
+        }
+        this.retryTask = Bukkit.getScheduler().runTaskLater(this, this::tickStatus, 45L);
     }
 
     @Override
@@ -215,7 +229,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         String ip = Bukkit.getIp().trim();
         int port = Bukkit.getPort();
         if (ip.isEmpty()) {
-            return "port `" + port + "`";
+            ip = "0.0.0.0";
         }
         String combined = (port == 25565) ? ip : ip + ":" + port;
         return "`" + combined + "`";
@@ -281,6 +295,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             return;
         }
         if (!canSendNow()) {
+            scheduleRetryAfterCooldown();
             return;
         }
         this.lastSnapshot = snapshot;
