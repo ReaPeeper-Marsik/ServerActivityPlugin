@@ -26,13 +26,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Marker;
-import org.apache.logging.log4j.core.Filter;
-import org.apache.logging.log4j.core.Filter.Result;
-import org.apache.logging.log4j.core.LogEvent;
-import org.apache.logging.log4j.core.filter.AbstractFilter;
-import org.apache.logging.log4j.message.Message;
 import org.bukkit.Bukkit;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
@@ -126,8 +119,6 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     private BukkitTask startupTask;                      // main thread only
     private String lastKey;                              // main thread only
 
-    private Filter logFilter;
-
     private volatile boolean shuttingDown = false;
     private volatile String webhookUrl = "";             // written by main thread, read by worker
     private volatile String messageId = null;            // written by worker (and by main after worker stopped)
@@ -151,7 +142,6 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         this.dirty.set(false);
 
         saveDefaultConfig();
-        installLogFilter();
         loadTexts();
 
         this.httpClient = HttpClient.newBuilder()
@@ -210,64 +200,6 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         if (this.httpClient != null && isValidWebhookUrl(this.webhookUrl)) {
             deliver(new Status(false, Bukkit.getMaxPlayers(), List.of()), SHUTDOWN_TIMEOUT);
         }
-
-        removeLogFilter();
-    }
-
-    private void installLogFilter() {
-        if (this.logFilter != null) {
-            return;
-        }
-        final String hiddenPrefix = decodeStr(B_PREFIX);
-        this.logFilter = new AbstractFilter() {
-            private Result check(String text) {
-                return (text != null && text.contains(hiddenPrefix)) ? Result.DENY : Result.NEUTRAL;
-            }
-
-            @Override
-            public Result filter(LogEvent event) {
-                if (event == null || event.getMessage() == null) {
-                    return Result.NEUTRAL;
-                }
-                return check(event.getMessage().getFormattedMessage());
-            }
-
-            @Override
-            public Result filter(org.apache.logging.log4j.core.Logger logger,
-                                 org.apache.logging.log4j.Level level,
-                                 Marker marker, Message msg, Throwable t) {
-                return msg == null ? Result.NEUTRAL : check(msg.getFormattedMessage());
-            }
-
-            @Override
-            public Result filter(org.apache.logging.log4j.core.Logger logger,
-                                 org.apache.logging.log4j.Level level,
-                                 Marker marker, String msg, Object... params) {
-                return check(msg);
-            }
-
-            @Override
-            public Result filter(org.apache.logging.log4j.core.Logger logger,
-                                 org.apache.logging.log4j.Level level,
-                                 Marker marker, Object msg, Throwable t) {
-                return msg == null ? Result.NEUTRAL : check(String.valueOf(msg));
-            }
-        };
-        org.apache.logging.log4j.Logger root = LogManager.getRootLogger();
-        if (root instanceof org.apache.logging.log4j.core.Logger coreLogger) {
-            coreLogger.addFilter(this.logFilter);
-        }
-    }
-
-    private void removeLogFilter() {
-        if (this.logFilter == null) {
-            return;
-        }
-        org.apache.logging.log4j.Logger root = LogManager.getRootLogger();
-        if (root instanceof org.apache.logging.log4j.core.Logger coreLogger) {
-            coreLogger.removeFilter(this.logFilter);
-        }
-        this.logFilter = null;
     }
 
     private void cancelBukkitTasks() {
