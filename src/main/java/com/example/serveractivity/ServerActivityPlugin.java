@@ -5,6 +5,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -123,10 +124,31 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         this.eventDebounceTask = Bukkit.getScheduler().runTaskLater(this, this::tickStatus, 15L);
     }
 
+    private boolean isShownInTab(Player player) {
+        if (player == null) {
+            return false;
+        }
+        if (player.hasPermission("serveractivity.hide") || player.hasMetadata("vanished")) {
+            return false;
+        }
+        try {
+            return player.isListed();
+        } catch (NoSuchMethodError | AbstractMethodError ignored) {
+            return true;
+        }
+    }
+
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
         if (!sender.hasPermission("serveractivity.admin") && !sender.isOp()) {
-            sender.sendMessage("§cУ тебя нет прав для этой команды.");
+            sender.sendMessage("§cYou do not have permission to use this command.");
+            return true;
+        }
+
+        if (args.length == 1 && args[0].equalsIgnoreCase("update")) {
+            this.lastSnapshot = null;
+            tickStatus();
+            sender.sendMessage("§aServer status card updated.");
             return true;
         }
 
@@ -136,14 +158,14 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             saveConfig();
             this.lastSnapshot = null;
             this.lastMessageId = null;
-            sender.sendMessage("§eВебхук и ID сообщения удалены. Отправка остановлена до /" + label + " load <webhook>.");
+            sender.sendMessage("§eWebhook URL and message ID cleared. Updates paused until /" + label + " load <webhook>.");
             return true;
         }
 
         if (args.length == 2 && args[0].equalsIgnoreCase("load")) {
             String newUrl = args[1].trim();
             if (!isValidWebhookUrl(newUrl)) {
-                sender.sendMessage("§cНеверная ссылка. Нужен вебхук с https://discord.com/api/webhooks/");
+                sender.sendMessage("§cInvalid URL. Expected a https://discord.com/api/webhooks/ URL.");
                 return true;
             }
             getConfig().set("webhook-url", newUrl);
@@ -153,18 +175,18 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             this.lastMessageId = null;
             schedulePeriodicTask();
             tickStatus();
-            sender.sendMessage("§aВебхук сохранён, статус отправлен.");
+            sender.sendMessage("§aWebhook saved and status card updated.");
             return true;
         }
 
-        sender.sendMessage("§eИспользование: /" + label + " <reload|load <webhook>>");
+        sender.sendMessage("§eUsage: /" + label + " <update|reload|load <webhook>>");
         return true;
     }
 
     @Override
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
         if (args.length == 1) {
-            return List.of("reload", "load").stream()
+            return List.of("update", "reload", "load").stream()
                     .filter(s -> s.startsWith(args[0].toLowerCase()))
                     .collect(Collectors.toList());
         }
@@ -187,9 +209,11 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         this.lastSnapshot = snapshot;
 
         int maxPlayers = Bukkit.getMaxPlayers();
-        String description = "***Server is offline*** (`0/" + maxPlayers + "`)\n\n"
+        long epochSec = Instant.now().getEpochSecond();
+        String description = "***Server is offline*** (`0/" + maxPlayers + "`)\n"
+                + "*Updated:* <t:" + epochSec + ":R>\n\n"
                 + "> *Try joining — status data may be inaccurate.*";
-        String json = buildEmbedJson("**Server Activity**", description, COLOR_OFFLINE);
+        String json = buildEmbedJson("**Server Activity**", description, COLOR_OFFLINE, Instant.now().toString());
         upsertWebhookMessageSync(url, json);
     }
 
@@ -204,6 +228,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         }
 
         List<String> onlineNames = Bukkit.getOnlinePlayers().stream()
+                .filter(this::isShownInTab)
                 .map(Player::getName)
                 .filter(name -> name != null && !name.isBlank())
                 .sorted()
@@ -221,11 +246,13 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         }
         this.lastSnapshot = snapshot;
 
+        long epochSec = Instant.now().getEpochSecond();
         String title = "**Server Activity**";
         String description;
 
         if (online == 0) {
-            description = "***Server is online*** (`0/" + maxPlayers + "`)";
+            description = "***Server is online*** (`0/" + maxPlayers + "`)\n"
+                    + "*Updated:* <t:" + epochSec + ":R>";
         } else {
             String playersList = onlineNames.stream()
                     .map(name -> "`" + name + "`")
@@ -233,10 +260,11 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
             description = "***Online Players:*** `" + online + "/" + maxPlayers + "`\n"
                     + "__*Who is:*__\n"
-                    + playersList;
+                    + playersList + "\n"
+                    + "*Updated:* <t:" + epochSec + ":R>";
         }
 
-        String json = buildEmbedJson(title, description, COLOR_ONLINE);
+        String json = buildEmbedJson(title, description, COLOR_ONLINE, Instant.now().toString());
         upsertWebhookMessageAsync(url, json);
     }
 
@@ -248,11 +276,12 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
                 || url.startsWith("https://discordapp.com/api/webhooks/");
     }
 
-    private String buildEmbedJson(String title, String description, int color) {
+    private String buildEmbedJson(String title, String description, int color, String isoTimestamp) {
         return "{\"embeds\":[{"
                 + "\"title\":\"" + escapeJson(title) + "\","
                 + "\"description\":\"" + escapeJson(description) + "\","
-                + "\"color\":" + color
+                + "\"color\":" + color + ","
+                + "\"timestamp\":\"" + escapeJson(isoTimestamp) + "\""
                 + "}]}";
     }
 
