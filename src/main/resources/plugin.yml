@@ -1,0 +1,4 @@
+name: ServerActivityPlugin
+version: 1.0
+main: com.example.serveractivity.ServerActivityPlugin
+api-version: '1.21'
