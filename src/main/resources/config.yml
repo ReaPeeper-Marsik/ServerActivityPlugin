@@ -6,7 +6,13 @@ heartbeat-seconds: 300   # 0 = off, minimum 60
 offline-text: "Server is sleeping or offline"
 offline-note: "Join the server to wake it up. Status data may be inaccurate."
 
-# 16:9 banners shown inside the Discord embed (leave empty "" to disable)
+# Address shown as "Server IP:" in the card (host or IPv4, optional :port).
+# Set it in-game or from the console with: /activity ip <address>
+# Leave "" to hide the line.
+server-ip: ""
+
+# Banner images shown inside the Discord embed.
+# Direct http(s) link to an image (16:9 recommended). Leave "" to disable.
 banners:
   online: "https://i.postimg.cc/xd6rmjJF/Server-Is-Online.jpg"
   offline: "https://i.postimg.cc/SKg09QYJ/Server-Is-Offline.jpg"
