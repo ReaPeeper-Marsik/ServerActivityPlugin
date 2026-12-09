@@ -1,14 +1,14 @@
-name: ServerActivityPlugin
-version: 1.1
+name: ServerActivity
+version: '1.1'
 main: com.example.serveractivity.ServerActivityPlugin
-api-version: '1.21'
+api-version: '1.21'   # поставьте вашу минимальную версию
 commands:
   activity:
-    description: Manage ServerActivityPlugin webhook
-    usage: /<command> <reload|load>
+    description: Manage the Discord status card
+    usage: /activity <update|reload|clear|load <webhook>>
     permission: serveractivity.admin
 permissions:
   serveractivity.admin:
-    description: Allows managing ServerActivityPlugin webhook
     default: op
-server-address: ""
+  serveractivity.hide:
+    default: false
