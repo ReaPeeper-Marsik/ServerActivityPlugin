@@ -1,3 +1,7 @@
-webhook-url: "PASTE HERE WEBHOOK"
+webhook-url: ""
 interval-seconds: 60
 heartbeat-seconds: 300   # 0 = off, minimum 60
+
+# Text of the red card shown when the server stops or goes to sleep
+offline-text: "Server is sleeping or offline"
+offline-note: "Join the server to wake it up. Status data may be inaccurate."
