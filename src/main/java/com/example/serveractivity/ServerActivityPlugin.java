@@ -28,7 +28,6 @@ public class ServerActivityPlugin extends JavaPlugin {
         int intervalSeconds = Math.max(15, getConfig().getInt("interval-seconds", 60));
         long ticks = intervalSeconds * 20L;
 
-        // Вызываем на основном потоке, чтобы безопасно читать список игроков Bukkit
         this.task = Bukkit.getScheduler().runTaskTimer(this, this::tickStatus, 40L, ticks);
     }
 
@@ -46,10 +45,8 @@ public class ServerActivityPlugin extends JavaPlugin {
         }
 
         int online = Bukkit.getOnlinePlayers().size();
-        int max = Bukkit.getMaxPlayers();
         boolean isSleeping = (online == 0);
 
-        // Если сервер уже в состоянии сна (0 игроков), не спамим повторно
         if (isSleeping && Boolean.TRUE.equals(this.lastWasSleeping)) {
             return;
         }
@@ -58,18 +55,19 @@ public class ServerActivityPlugin extends JavaPlugin {
         String content;
         if (isSleeping) {
             content = "**Server Activity**\n\n"
-                    + "Server is sleeping (`0/" + max + "`)\n\n"
-                    + "_Next update: every 1 minute._";
+                    + "***Server is sleeping*** (`0/20`)\n\n"
+                    + "*Next update:* `Every 1 minute.`";
         } else {
             String playersList = Bukkit.getOnlinePlayers().stream()
                     .map(Player::getName)
+                    .map(name -> "`" + name + "`")
                     .collect(Collectors.joining("\n"));
 
             content = "**Server Activity**\n\n"
-                    + "Online Players: `" + online + "/" + max + "`\n"
-                    + "Who is:\n"
+                    + "***Online Players:*** `" + online + "/10000`\n"
+                    + "__*Who is:*__\n"
                     + playersList + "\n\n"
-                    + "_Next update: every 1 minute._";
+                    + "*Next update:* `Every 1 minute.`";
         }
 
         String json = "{\"content\":\"" + escapeJson(content) + "\"}";
