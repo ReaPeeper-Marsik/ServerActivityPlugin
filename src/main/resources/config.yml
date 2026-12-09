@@ -5,3 +5,8 @@ heartbeat-seconds: 300   # 0 = off, minimum 60
 # Text of the red card shown when the server stops or goes to sleep
 offline-text: "Server is sleeping or offline"
 offline-note: "Join the server to wake it up. Status data may be inaccurate."
+
+# 16:9 banners shown inside the Discord embed (leave empty "" to disable)
+banners:
+  online: "https://i.postimg.cc/xd6rmjJF/Server-Is-Online.jpg"
+  offline: "https://i.postimg.cc/SKg09QYJ/Server-Is-Offline.jpg"
