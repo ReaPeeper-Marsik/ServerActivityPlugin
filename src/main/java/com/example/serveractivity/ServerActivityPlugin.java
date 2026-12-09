@@ -46,7 +46,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         }
 
         this.httpClient = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(5))
+                .connectTimeout(Duration.ofSeconds(3))
                 .build();
 
         Bukkit.getPluginManager().registerEvents(this, this);
@@ -111,7 +111,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         if (this.eventDebounceTask != null) {
             this.eventDebounceTask.cancel();
         }
-        this.eventDebounceTask = Bukkit.getScheduler().runTaskLater(this, this::tickStatus, 40L);
+        this.eventDebounceTask = Bukkit.getScheduler().runTaskLater(this, this::tickStatus, 20L);
     }
 
     @Override
@@ -307,7 +307,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
                 HttpRequest patchRequest = HttpRequest.newBuilder()
                         .uri(URI.create(webhookUrl + "/messages/" + this.lastMessageId))
                         .header("Content-Type", "application/json")
-                        .timeout(Duration.ofSeconds(3))
+                        .timeout(Duration.ofMillis(1500))
                         .method("PATCH", HttpRequest.BodyPublishers.ofString(json))
                         .build();
 
@@ -321,7 +321,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             HttpRequest postRequest = HttpRequest.newBuilder()
                     .uri(URI.create(waitUrl))
                     .header("Content-Type", "application/json")
-                    .timeout(Duration.ofSeconds(3))
+                    .timeout(Duration.ofMillis(1500))
                     .POST(HttpRequest.BodyPublishers.ofString(json))
                     .build();
 
@@ -331,6 +331,9 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     }
 
     private void saveMessageId(String id) {
+        if (!isEnabled()) {
+            return;
+        }
         Bukkit.getScheduler().runTask(this, () -> {
             getConfig().set("last-message-id", id);
             saveConfig();
