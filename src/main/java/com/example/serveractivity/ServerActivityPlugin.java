@@ -56,13 +56,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             getCommand("activity").setTabCompleter(this);
         }
 
-        this.startupTask = Bukkit.getScheduler().runTaskLater(this, () -> {
-            if (Bukkit.getOnlinePlayers().isEmpty()) {
-                sendStartupCard();
-            } else {
-                tickStatus();
-            }
-        }, 60L);
+        this.startupTask = Bukkit.getScheduler().runTaskLater(this, this::tickStatus, 60L);
 
         schedulePeriodicTask();
     }
@@ -70,7 +64,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     @Override
     public void onDisable() {
         cancelTasks();
-        sendOfflineCardSync();
+        sendSleepingCardSync();
     }
 
     private void cancelTasks() {
@@ -166,38 +160,21 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         return List.of();
     }
 
-    private void sendStartupCard() {
+    private void sendSleepingCardSync() {
         String url = getConfig().getString("webhook-url", "").trim();
         if (!isValidWebhookUrl(url)) {
             return;
         }
-        int maxPlayers = Bukkit.getMaxPlayers();
-        String snapshot = "STARTED:" + maxPlayers;
-        if (snapshot.equals(this.lastSnapshot)) {
-            return;
-        }
-        this.lastSnapshot = snapshot;
-
-        String description = "***Server is online*** (`0/" + maxPlayers + "`)";
-        String json = buildEmbedJson("**Server Activity**", description, COLOR_ONLINE);
-        upsertWebhookMessageAsync(url, json);
-    }
-
-    private void sendOfflineCardSync() {
-        String url = getConfig().getString("webhook-url", "").trim();
-        if (!isValidWebhookUrl(url)) {
-            return;
-        }
-        String snapshot = "OFFLINE";
+        String snapshot = "SLEEPING_SHUTDOWN";
         if (snapshot.equals(this.lastSnapshot)) {
             return;
         }
         this.lastSnapshot = snapshot;
 
         int maxPlayers = Bukkit.getMaxPlayers();
-        String description = "***Server is offline*** (`0/" + maxPlayers + "`)\n\n"
+        String description = "***Server is sleeping*** (`0/" + maxPlayers + "`)\n\n"
                 + "> *Try joining — status data may be inaccurate.*";
-        String json = buildEmbedJson("**Server Activity**", description, COLOR_OFFLINE);
+        String json = buildEmbedJson("**Server Activity**", description, COLOR_SLEEPING);
         upsertWebhookMessageSync(url, json);
     }
 
@@ -214,11 +191,10 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
         int online = onlineNames.size();
         int maxPlayers = Bukkit.getMaxPlayers();
-        boolean isSleeping = (online == 0);
 
-        String snapshot = isSleeping
-                ? "SLEEPING:" + maxPlayers
-                : "ONLINE:" + maxPlayers + ":" + String.join(",", onlineNames);
+        String snapshot = (online == 0)
+                ? "ONLINE_EMPTY:" + maxPlayers
+                : "ONLINE_PLAYERS:" + maxPlayers + ":" + String.join(",", onlineNames);
 
         if (snapshot.equals(this.lastSnapshot)) {
             return;
@@ -227,13 +203,11 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
         String title = "**Server Activity**";
         String description;
-        int color;
+        int color = COLOR_ONLINE;
 
-        if (isSleeping) {
-            color = COLOR_SLEEPING;
-            description = "***Server is sleeping*** (`0/" + maxPlayers + "`)";
+        if (online == 0) {
+            description = "***Server is online*** (`0/" + maxPlayers + "`)";
         } else {
-            color = COLOR_ONLINE;
             String playersList = onlineNames.stream()
                     .map(name -> "`" + name + "`")
                     .collect(Collectors.joining("\n"));
