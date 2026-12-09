@@ -1,7 +1,7 @@
 name: ServerActivity
 version: '1.1'
 main: com.example.serveractivity.ServerActivityPlugin
-api-version: '1.21'   # поставьте вашу минимальную версию
+api-version: '26.3'
 commands:
   activity:
     description: Manage the Discord status card
