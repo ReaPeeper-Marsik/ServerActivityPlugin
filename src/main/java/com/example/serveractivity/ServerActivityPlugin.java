@@ -12,8 +12,11 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -23,6 +26,8 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -42,12 +47,14 @@ import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitTask;
 
 /**
- * Keeps ONE Discord webhook message up to date.
+ * Keeps TWO Discord messages (same webhook, same channel) up to date:
+ *  - STATUS: online/offline, players, banner
+ *  - INFO:   server IP, version, peak players today, TPS and RAM
  *
  * Threading model:
- *  - Main thread: reads Bukkit state, builds an immutable Status, hands it to the worker.
+ *  - Main thread: reads Bukkit state, builds immutable snapshots, hands them to the worker.
  *  - Worker thread ("ServerActivity-Discord"): the ONLY place that talks to Discord and the only
- *    writer of messageId. Requests are strictly serialized, pending updates are coalesced.
+ *    writer of the message IDs. Requests are strictly serialized, pending updates are coalesced.
  *  - Bukkit config is touched only from the main thread.
  *
  * Source is ASCII-only on purpose (independent from the compiler's file encoding).
@@ -56,10 +63,12 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
     private static final int COLOR_ONLINE = 0x2ECC71;
     private static final int COLOR_OFFLINE = 0xE74C3C;
+    private static final int COLOR_INFO = 0x3498DB;
+    private static final int COLOR_INFO_OFFLINE = 0x95A5A6;
 
     private static final String ADMIN_PERMISSION = "serveractivity.admin";
     private static final String HIDE_PERMISSION = "serveractivity.hide";
-    private static final String USER_AGENT = "ServerActivity/1.0 (Bukkit plugin)";
+    private static final String USER_AGENT = "ServerActivity/2.0 (Bukkit plugin)";
 
     private static final String DEFAULT_OFFLINE_TEXT = "Server is sleeping or offline";
     private static final String DEFAULT_OFFLINE_NOTE =
@@ -69,6 +78,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     private static final int MAX_LIST_CHARS = 3500;           // embed description limit is 4096
     private static final int MAX_IMAGE_URL_LENGTH = 2048;
     private static final int MAX_SERVER_IP_LENGTH = 100;
+    private static final double BYTES_PER_GB = 1024.0 * 1024.0 * 1024.0;
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(10);
     private static final Duration SHUTDOWN_TIMEOUT = Duration.ofSeconds(2);
     private static final long SHUTDOWN_BUDGET_MILLIS = 3500L; // total time onDisable() may block the main thread
@@ -80,6 +90,9 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     // host or IPv4, optional :port. Letters, digits, dots and hyphens only -> safe to put into the card.
     private static final Pattern SERVER_IP_PATTERN = Pattern.compile("^[A-Za-z0-9][A-Za-z0-9.-]*(?::\\d{1,5})?$");
 
+    /** Which of the two Discord messages a request is about. */
+    private enum Target { STATUS, INFO }
+
     private HttpClient httpClient;
     private volatile ScheduledThreadPoolExecutor worker;
     private ScheduledFuture<?> heartbeatFuture;          // main thread only
@@ -88,14 +101,20 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     private BukkitTask eventDebounceTask;                // main thread only
     private BukkitTask startupTask;                      // main thread only
     private String lastKey;                              // main thread only
+    private String lastInfoKey;                          // main thread only
+    private ZoneId zone = ZoneId.systemDefault();        // main thread only
+    private LocalDate peakDate = null;                   // main thread only
 
     private volatile boolean shuttingDown = false;
     private volatile String webhookUrl = "";             // written by main thread, read by worker
-    private volatile String messageId = null;            // written by worker (and by main after worker stopped)
+    private volatile String statusMessageId = null;      // written by worker (and by main after worker stopped)
+    private volatile String infoMessageId = null;        // written by worker (and by main after worker stopped)
     private volatile Status latest = null;               // last status to show
+    private volatile Info latestInfo = null;             // last info snapshot (TPS, peak)
     private volatile long notBefore = 0L;                // rate-limit / backoff deadline (epoch millis)
     private volatile int failures = 0;
-    private final AtomicBoolean dirty = new AtomicBoolean(false);
+    private final AtomicBoolean dirtyStatus = new AtomicBoolean(false);
+    private final AtomicBoolean dirtyInfo = new AtomicBoolean(false);
 
     private volatile String offlineText = DEFAULT_OFFLINE_TEXT;
     private volatile String offlineNote = DEFAULT_OFFLINE_NOTE;
@@ -103,6 +122,13 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     private volatile String offlineBannerUrl = "";       // empty = no banner
     private volatile String rejectedBanner = null;       // banner URL Discord refused (cleared on reload)
     private volatile String serverIp = "";               // empty = no "Server IP" line
+
+    private volatile boolean infoEnabled = true;
+    private volatile boolean showVersion = true;
+    private volatile boolean showPeak = true;
+    private volatile boolean showPerformance = true;
+    private volatile String versionText = "";
+    private volatile int peakToday = 0;
 
     // ------------------------------------------------------------------ lifecycle
 
@@ -112,11 +138,16 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         this.failures = 0;
         this.notBefore = 0L;
         this.latest = null;
+        this.latestInfo = null;
         this.lastKey = null;
-        this.dirty.set(false);
+        this.lastInfoKey = null;
+        this.dirtyStatus.set(false);
+        this.dirtyInfo.set(false);
 
         saveDefaultConfig();
-        loadTextsAndBanners();
+        loadSettings();
+        this.versionText = detectVersion();
+        loadPeak();
 
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(5))
@@ -132,7 +163,8 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         this.worker = executor;
 
         this.webhookUrl = readWebhookFromConfig();
-        this.messageId = loadMessageId();
+        this.statusMessageId = loadMessageId(Target.STATUS);
+        this.infoMessageId = loadMessageId(Target.INFO);
 
         Bukkit.getPluginManager().registerEvents(this, this);
 
@@ -173,10 +205,13 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             }
         }
 
-        // Nobody else sends now, so the offline card is guaranteed to be the last write.
-        // The whole shutdown is limited by SHUTDOWN_BUDGET_MILLIS.
+        // Nobody else sends now, so the offline cards are guaranteed to be the last writes.
+        // The whole shutdown is limited by SHUTDOWN_BUDGET_MILLIS; the main card goes first.
         if (this.httpClient != null && isValidWebhookUrl(this.webhookUrl)) {
-            deliver(new Status(false, Bukkit.getMaxPlayers(), List.of()), SHUTDOWN_TIMEOUT, deadline);
+            deliverStatus(new Status(false, Bukkit.getMaxPlayers(), List.of()), SHUTDOWN_TIMEOUT, deadline);
+            if (this.infoEnabled) {
+                deliverInfo(new Info(Double.NaN, this.peakToday), false, SHUTDOWN_TIMEOUT, deadline);
+            }
         }
 
         // Release the HTTP client's own threads/connections (matters for plugin reloads).
@@ -228,10 +263,10 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     }
 
     /**
-     * Reads the offline texts, banner URLs and server IP from config.yml (main thread only).
-     * Missing, empty or invalid banner / IP = not shown (old configs without these keys keep working as before).
+     * Reads texts, banners, server IP, time zone and info-card options from config.yml (main thread only).
+     * Missing, empty or invalid banner / IP = not shown (old configs keep working as before).
      */
-    private void loadTextsAndBanners() {
+    private void loadSettings() {
         String text = getConfig().getString("offline-text", "");
         String note = getConfig().getString("offline-note", "");
         this.offlineText = (text == null || text.isBlank()) ? DEFAULT_OFFLINE_TEXT : text.trim();
@@ -242,6 +277,28 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         this.rejectedBanner = null; // give banners another chance after a reload
 
         this.serverIp = readServerIp();
+
+        this.infoEnabled = getConfig().getBoolean("info-card.enabled", true);
+        this.showVersion = getConfig().getBoolean("info-card.show-version", true);
+        this.showPeak = getConfig().getBoolean("info-card.show-peak", true);
+        this.showPerformance = getConfig().getBoolean("info-card.show-performance", true);
+
+        loadZone();
+    }
+
+    private void loadZone() {
+        String tz = getConfig().getString("timezone", "");
+        tz = tz == null ? "" : tz.trim();
+        if (tz.isEmpty()) {
+            this.zone = ZoneId.systemDefault();
+            return;
+        }
+        try {
+            this.zone = ZoneId.of(tz);
+        } catch (DateTimeException e) {
+            getLogger().warning("Unknown 'timezone' value '" + tz + "', using the server's time zone instead.");
+            this.zone = ZoneId.systemDefault();
+        }
     }
 
     private String readBanner(String path) {
@@ -273,6 +330,88 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
     private static String onOff(String bannerUrl) {
         return bannerUrl.isEmpty() ? "off" : "on";
+    }
+
+    // ------------------------------------------------------------------ version / TPS / RAM / peak
+
+    /** "Paper 26.3": server name + Minecraft version taken from the Bukkit API version string. */
+    private static String detectVersion() {
+        try {
+            String bukkitVersion = Bukkit.getBukkitVersion(); // e.g. "26.3-R0.1-SNAPSHOT"
+            int dash = bukkitVersion.indexOf('-');
+            String mc = dash > 0 ? bukkitVersion.substring(0, dash) : bukkitVersion;
+            return (Bukkit.getName() + " " + mc).replace('`', '\'').trim();
+        } catch (RuntimeException e) {
+            return "";
+        }
+    }
+
+    /** 1-minute TPS average (Paper), capped at 20. NaN if the server can't tell. */
+    private static double readTps() {
+        try {
+            double[] tps = Bukkit.getTPS();
+            if (tps != null && tps.length > 0) {
+                return Math.min(20.0, tps[0]);
+            }
+        } catch (Throwable ignored) {
+        }
+        return Double.NaN;
+    }
+
+    private static String formatTps(double tps) {
+        return Double.isNaN(tps) ? "n/a" : String.format(Locale.ROOT, "%.1f", tps);
+    }
+
+    /** JVM heap usage (what the Java process uses), not the RAM of the whole host. */
+    private static String formatRam() {
+        Runtime rt = Runtime.getRuntime();
+        long max = rt.maxMemory() == Long.MAX_VALUE ? rt.totalMemory() : rt.maxMemory();
+        long used = rt.totalMemory() - rt.freeMemory();
+        return String.format(Locale.ROOT, "%.1f / %.1f GB", used / BYTES_PER_GB, max / BYTES_PER_GB);
+    }
+
+    private Path peakFile() {
+        return getDataFolder().toPath().resolve("peak.txt");
+    }
+
+    /** Loads today's peak from peak.txt ("yyyy-MM-dd count"). A file from another day is ignored. */
+    private void loadPeak() {
+        this.peakDate = LocalDate.now(this.zone);
+        this.peakToday = 0;
+        try {
+            Path file = peakFile();
+            if (!Files.isRegularFile(file)) {
+                return;
+            }
+            String[] parts = Files.readString(file, StandardCharsets.UTF_8).trim().split("\\s+");
+            if (parts.length == 2 && LocalDate.parse(parts[0]).equals(this.peakDate)) {
+                this.peakToday = Math.max(0, Integer.parseInt(parts[1]));
+            }
+        } catch (IOException | RuntimeException e) {
+            getLogger().warning("Could not read peak.txt, starting from 0: " + e);
+        }
+    }
+
+    /** Called on the main thread with the number of VISIBLE players. */
+    private void updatePeak(int visiblePlayers) {
+        LocalDate today = LocalDate.now(this.zone);
+        boolean changed = false;
+        if (!today.equals(this.peakDate)) {
+            this.peakDate = today;
+            this.peakToday = visiblePlayers; // new day: players that are already online count
+            changed = true;
+        } else if (visiblePlayers > this.peakToday) {
+            this.peakToday = visiblePlayers;
+            changed = true;
+        }
+        if (changed) {
+            try {
+                getDataFolder().mkdirs();
+                Files.writeString(peakFile(), this.peakDate + " " + this.peakToday, StandardCharsets.UTF_8);
+            } catch (IOException e) {
+                getLogger().warning("Could not save peak.txt: " + e);
+            }
+        }
     }
 
     // ------------------------------------------------------------------ events
@@ -340,22 +479,23 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
                 return true;
             }
             tickStatus(true);
-            sender.sendMessage("\u00a7aServer status card update queued.");
+            sender.sendMessage("\u00a7aServer status cards update queued.");
             return true;
         }
 
         if (args.length == 1 && args[0].equalsIgnoreCase("reload")) {
             reloadConfig();
-            loadTextsAndBanners();
+            loadSettings();
             applyWebhook(readWebhookFromConfig());
             schedulePeriodicTask();
             scheduleHeartbeat();
             sender.sendMessage("\u00a77Banners: online " + onOff(this.onlineBannerUrl)
                     + ", offline " + onOff(this.offlineBannerUrl) + ".");
             sender.sendMessage("\u00a77Server IP: " + (this.serverIp.isEmpty() ? "not set" : this.serverIp) + ".");
+            sender.sendMessage("\u00a77Info card: " + (this.infoEnabled ? "on" : "off") + ".");
             if (isValidWebhookUrl(this.webhookUrl)) {
                 tickStatus(true);
-                sender.sendMessage("\u00a7aConfig reloaded, status card update queued.");
+                sender.sendMessage("\u00a7aConfig reloaded, status cards update queued.");
             } else {
                 sender.sendMessage("\u00a7eConfig reloaded, but webhook-url is empty or invalid. Updates are paused.");
             }
@@ -371,10 +511,13 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             saveConfig();
             this.webhookUrl = "";
             this.latest = null;
+            this.latestInfo = null;
             this.lastKey = null;
-            this.dirty.set(false);
-            resetMessageAsync();
-            sender.sendMessage("\u00a7eWebhook URL and message ID cleared. Updates paused until /" + label + " load <webhook>.");
+            this.lastInfoKey = null;
+            this.dirtyStatus.set(false);
+            this.dirtyInfo.set(false);
+            resetMessagesAsync();
+            sender.sendMessage("\u00a7eWebhook URL and message IDs cleared. Updates paused until /" + label + " load <webhook>.");
             return true;
         }
 
@@ -394,7 +537,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             applyWebhook(newUrl);
             schedulePeriodicTask();
             tickStatus(true);
-            sender.sendMessage("\u00a7aWebhook saved, status card update queued.");
+            sender.sendMessage("\u00a7aWebhook saved, status cards update queued.");
             return true;
         }
 
@@ -422,8 +565,8 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             getConfig().set("server-ip", "");
             saveConfig();
             this.serverIp = "";
-            refreshCardAfterIpChange();
-            sender.sendMessage("\u00a7eServer IP removed from the status card.");
+            refreshCardsAfterIpChange();
+            sender.sendMessage("\u00a7eServer IP removed from the status cards.");
             return true;
         }
 
@@ -435,12 +578,12 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         getConfig().set("server-ip", value);
         saveConfig();
         this.serverIp = value;
-        refreshCardAfterIpChange();
+        refreshCardsAfterIpChange();
         sender.sendMessage("\u00a7aServer IP saved: \u00a7f" + value);
         return true;
     }
 
-    private void refreshCardAfterIpChange() {
+    private void refreshCardsAfterIpChange() {
         if (isValidWebhookUrl(this.webhookUrl)) {
             tickStatus(true);
         }
@@ -474,8 +617,10 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         this.webhookUrl = newUrl;
         if (!newUrl.equals(old)) {
             this.lastKey = null;
+            this.lastInfoKey = null;
             this.latest = null;
-            resetMessageAsync(); // a message ID belongs to one webhook
+            this.latestInfo = null;
+            resetMessagesAsync(); // message IDs belong to one webhook
         }
     }
 
@@ -500,19 +645,34 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         }
         names.sort(String.CASE_INSENSITIVE_ORDER);
 
+        updatePeak(names.size());
+
+        boolean queued = false;
+
         Status status = new Status(true, Bukkit.getMaxPlayers(), names);
         String key = status.key();
-        if (!force && key.equals(this.lastKey)) {
-            return;
+        if (force || !key.equals(this.lastKey)) {
+            this.lastKey = key;
+            this.latest = status;
+            this.dirtyStatus.set(true);
+            queued = true;
         }
-        this.lastKey = key;
-        enqueue(status);
-    }
 
-    private void enqueue(Status status) {
-        this.latest = status;
-        this.dirty.set(true);
-        scheduleFlush(0L);
+        if (this.infoEnabled) {
+            // TPS changes constantly, so it is only stored here and sent with the next update/heartbeat.
+            this.latestInfo = new Info(readTps(), this.peakToday);
+            String infoKey = this.peakToday + "|" + this.serverIp + "|" + this.versionText + "|"
+                    + this.showVersion + this.showPeak + this.showPerformance;
+            if (force || !infoKey.equals(this.lastInfoKey)) {
+                this.lastInfoKey = infoKey;
+                this.dirtyInfo.set(true);
+                queued = true;
+            }
+        }
+
+        if (queued) {
+            scheduleFlush(0L);
+        }
     }
 
     // ------------------------------------------------------------------ worker thread
@@ -533,7 +693,11 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             if (this.shuttingDown || this.latest == null) {
                 return;
             }
-            this.dirty.set(true); // re-send the current state with a fresh "Updated" time
+            // re-send the current state with a fresh "Updated" time (and fresh RAM / last known TPS)
+            this.dirtyStatus.set(true);
+            if (this.infoEnabled && this.latestInfo != null) {
+                this.dirtyInfo.set(true);
+            }
             flush();
         } catch (Throwable t) {
             getLogger().log(Level.WARNING, "Heartbeat failed", t);
@@ -545,44 +709,88 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             if (this.shuttingDown) {
                 return;
             }
-            if (!this.dirty.getAndSet(false)) {
+            boolean sendStatus = this.dirtyStatus.getAndSet(false);
+            boolean sendInfo = this.dirtyInfo.getAndSet(false);
+            if (!sendStatus && !sendInfo) {
                 return;
             }
+
             long wait = this.notBefore - System.currentTimeMillis();
             if (wait > 0) {
-                this.dirty.set(true);
+                if (sendStatus) {
+                    this.dirtyStatus.set(true);
+                }
+                if (sendInfo) {
+                    this.dirtyInfo.set(true);
+                }
                 scheduleFlush(wait);
                 return;
             }
-            Status status = this.latest;
-            if (status == null) {
-                return;
+
+            long retrySeconds = 0L;
+
+            if (sendStatus) {
+                Status status = this.latest;
+                if (status != null) {
+                    retrySeconds = deliverStatus(status, REQUEST_TIMEOUT, NO_DEADLINE);
+                }
+                if (retrySeconds > 0) {
+                    this.dirtyStatus.set(true);
+                }
             }
-            long retrySeconds = deliver(status, REQUEST_TIMEOUT, NO_DEADLINE);
+
+            if (sendInfo) {
+                Info info = this.latestInfo;
+                if (retrySeconds > 0) {
+                    this.dirtyInfo.set(true); // do not hammer Discord right after a failure
+                } else if (info != null && this.infoEnabled) {
+                    retrySeconds = deliverInfo(info, true, REQUEST_TIMEOUT, NO_DEADLINE);
+                    if (retrySeconds > 0) {
+                        this.dirtyInfo.set(true);
+                    }
+                }
+            }
+
             if (retrySeconds > 0) {
                 this.notBefore = System.currentTimeMillis() + retrySeconds * 1000L;
-                this.dirty.set(true);
                 scheduleFlush(retrySeconds * 1000L);
             }
         } catch (Throwable t) {
-            getLogger().log(Level.WARNING, "Unexpected error while updating the status card", t);
+            getLogger().log(Level.WARNING, "Unexpected error while updating the status cards", t);
         }
     }
 
+    private long deliverStatus(Status status, Duration timeout, long deadlineMillis) {
+        return send(Target.STATUS,
+                () -> buildStatusJson(status),
+                body -> dropRejectedBanner(status, body),
+                timeout, deadlineMillis);
+    }
+
+    private long deliverInfo(Info info, boolean online, Duration timeout, long deadlineMillis) {
+        return send(Target.INFO,
+                () -> buildInfoJson(info, online),
+                body -> false,
+                timeout, deadlineMillis);
+    }
+
     /**
-     * Sends the status (PATCH existing message, POST if there is none or it was deleted).
+     * Sends one card (PATCH the existing message, POST if there is none or it was deleted).
      * Blocking. Returns 0 on success (or when there is nothing to do), otherwise seconds to wait before retrying.
      * deadlineMillis (epoch millis) limits the total time; use NO_DEADLINE for normal updates.
+     * retryOnBadRequest is asked once on HTTP 400; when it returns true the payload is rebuilt and sent again.
      */
-    private long deliver(Status status, Duration timeout, long deadlineMillis) {
+    private long send(Target target, Supplier<String> jsonSupplier, Predicate<String> retryOnBadRequest,
+                      Duration timeout, long deadlineMillis) {
         final String url = this.webhookUrl;
         if (this.httpClient == null || !isValidWebhookUrl(url)) {
             return 0L;
         }
-        final String json = buildPayloadJson(status);
+        final String json = jsonSupplier.get();
+        final String name = target == Target.STATUS ? "status" : "info";
 
         try {
-            String id = this.messageId;
+            String id = getMessageId(target);
             if (id != null && !id.isEmpty()) {
                 Duration patchTimeout = limit(timeout, deadlineMillis);
                 if (patchTimeout == null) {
@@ -599,15 +807,14 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
                 if (code == 429) {
                     return rateLimited(patchResp);
                 }
-                if (code == 400 && dropRejectedBanner(status, patchResp.body())) {
-                    return deliver(status, timeout, deadlineMillis); // retry once without the banner
+                if (code == 400 && retryOnBadRequest.test(patchResp.body())) {
+                    return send(target, jsonSupplier, retryOnBadRequest, timeout, deadlineMillis);
                 }
                 if (code != 404) {
-                    return failed("PATCH", code, patchResp.body());
+                    return failed("PATCH (" + name + ")", code, patchResp.body());
                 }
-                getLogger().info("Status message not found anymore, creating a new one.");
-                this.messageId = null;
-                deleteMessageIdFile();
+                getLogger().info("The " + name + " message was not found anymore, creating a new one.");
+                setMessageId(target, null);
             }
 
             Duration postTimeout = limit(timeout, deadlineMillis);
@@ -621,10 +828,9 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             if (code >= 200 && code < 300) {
                 String newId = extractMessageId(postResp.body());
                 if (newId != null) {
-                    this.messageId = newId;
-                    saveMessageIdFile(newId);
+                    setMessageId(target, newId);
                 } else {
-                    getLogger().warning("Discord accepted the message but no message ID was found in the response.");
+                    getLogger().warning("Discord accepted the " + name + " message but no message ID was found in the response.");
                 }
                 this.failures = 0;
                 return 0L;
@@ -632,10 +838,10 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             if (code == 429) {
                 return rateLimited(postResp);
             }
-            if (code == 400 && dropRejectedBanner(status, postResp.body())) {
-                return deliver(status, timeout, deadlineMillis); // retry once without the banner
+            if (code == 400 && retryOnBadRequest.test(postResp.body())) {
+                return send(target, jsonSupplier, retryOnBadRequest, timeout, deadlineMillis);
             }
-            return failed("POST", code, postResp.body());
+            return failed("POST (" + name + ")", code, postResp.body());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt(); // only happens while stopping
             return 0L;
@@ -783,13 +989,14 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         return URI.create(parts[0] + query);
     }
 
-    private String buildPayloadJson(Status status) {
+    private String buildStatusJson(Status status) {
         long epochSec = Instant.now().getEpochSecond();
         String description;
         int color;
         final String bannerUrl = bannerFor(status);
         final String ip = this.serverIp;
-        final String ipLine = ip.isEmpty() ? "" : "***Server IP:*** `" + ip + "`\n";
+        // With the info card enabled the IP lives there; otherwise it stays in the main card.
+        final String ipLine = (ip.isEmpty() || this.infoEnabled) ? "" : "***Server IP:*** `" + ip + "`\n";
 
         if (!status.online) {
             color = COLOR_OFFLINE;
@@ -836,6 +1043,43 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             embed.add("image", image);
         }
 
+        return wrapEmbed(embed);
+    }
+
+    private String buildInfoJson(Info info, boolean online) {
+        long epochSec = Instant.now().getEpochSecond();
+        final String ip = this.serverIp;
+
+        StringBuilder d = new StringBuilder();
+        if (!ip.isEmpty()) {
+            d.append("***Server IP:*** `").append(ip).append("`\n");
+        }
+        if (this.showVersion && !this.versionText.isEmpty()) {
+            d.append("***Version:*** `").append(this.versionText).append("`\n");
+        }
+        if (this.showPeak) {
+            d.append("***Peak today:*** `").append(info.peak).append("`\n");
+        }
+        if (this.showPerformance) {
+            if (online) {
+                d.append("***TPS:*** `").append(formatTps(info.tps)).append("`  ")
+                        .append("***RAM:*** `").append(formatRam()).append("`\n");
+            } else {
+                d.append("***TPS / RAM:*** unavailable while offline\n");
+            }
+        }
+        d.append("*Updated:* <t:").append(epochSec).append(":R>");
+
+        JsonObject embed = new JsonObject();
+        embed.addProperty("title", "**Server Info**");
+        embed.addProperty("description", d.toString());
+        embed.addProperty("color", online ? COLOR_INFO : COLOR_INFO_OFFLINE);
+        embed.addProperty("timestamp", Instant.ofEpochSecond(epochSec).toString());
+
+        return wrapEmbed(embed);
+    }
+
+    private static String wrapEmbed(JsonObject embed) {
         JsonArray embeds = new JsonArray();
         embeds.add(embed);
 
@@ -869,61 +1113,71 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         return null;
     }
 
-    // ------------------------------------------------------------------ message id persistence (own file, no config writes from other threads)
+    // ------------------------------------------------------------------ message id persistence (own files, no config writes from other threads)
 
-    private Path stateFile() {
-        return getDataFolder().toPath().resolve("message-id.txt");
+    private Path idFile(Target target) {
+        return getDataFolder().toPath().resolve(target == Target.STATUS ? "message-id.txt" : "info-message-id.txt");
     }
 
-    private String loadMessageId() {
+    private String getMessageId(Target target) {
+        return target == Target.STATUS ? this.statusMessageId : this.infoMessageId;
+    }
+
+    /** Updates the in-memory ID and the file (null = forget). Worker thread, or main thread after the worker stopped. */
+    private void setMessageId(Target target, String id) {
+        if (target == Target.STATUS) {
+            this.statusMessageId = id;
+        } else {
+            this.infoMessageId = id;
+        }
+        if (id == null) {
+            try {
+                Files.deleteIfExists(idFile(target));
+            } catch (IOException e) {
+                getLogger().warning("Could not delete " + idFile(target).getFileName() + ": " + e);
+            }
+        } else {
+            try {
+                getDataFolder().mkdirs();
+                Files.writeString(idFile(target), id, StandardCharsets.UTF_8);
+            } catch (IOException e) {
+                getLogger().warning("Could not save " + idFile(target).getFileName() + ": " + e);
+            }
+        }
+    }
+
+    private String loadMessageId(Target target) {
         String id = null;
         try {
-            Path file = stateFile();
+            Path file = idFile(target);
             if (Files.isRegularFile(file)) {
                 id = Files.readString(file, StandardCharsets.UTF_8).trim();
             }
         } catch (IOException e) {
-            getLogger().warning("Could not read message-id.txt: " + e);
+            getLogger().warning("Could not read " + idFile(target).getFileName() + ": " + e);
         }
-        if (id == null || id.isEmpty()) {
+        if ((id == null || id.isEmpty()) && target == Target.STATUS) {
             id = getConfig().getString("last-message-id", ""); // legacy location
         }
         id = id == null ? "" : id.trim();
         return DIGITS.matcher(id).matches() ? id : null;
     }
 
-    private void saveMessageIdFile(String id) {
-        try {
-            getDataFolder().mkdirs();
-            Files.writeString(stateFile(), id, StandardCharsets.UTF_8);
-        } catch (IOException e) {
-            getLogger().warning("Could not save message-id.txt: " + e);
-        }
-    }
-
-    private void deleteMessageIdFile() {
-        try {
-            Files.deleteIfExists(stateFile());
-        } catch (IOException e) {
-            getLogger().warning("Could not delete message-id.txt: " + e);
-        }
-    }
-
-    private void resetMessageAsync() {
+    private void resetMessagesAsync() {
         ScheduledThreadPoolExecutor w = this.worker;
         if (w == null) {
             return;
         }
         try {
             w.execute(() -> {
-                this.messageId = null;
-                deleteMessageIdFile();
+                setMessageId(Target.STATUS, null);
+                setMessageId(Target.INFO, null);
             });
         } catch (RejectedExecutionException ignored) {
         }
     }
 
-    // ------------------------------------------------------------------ model
+    // ------------------------------------------------------------------ models
 
     private static final class Status {
         final boolean online;
@@ -940,6 +1194,16 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             return online
                     ? "ONLINE:" + maxPlayers + ":" + String.join(",", names)
                     : "OFFLINE:" + maxPlayers;
+        }
+    }
+
+    private static final class Info {
+        final double tps; // NaN = unknown
+        final int peak;
+
+        Info(double tps, int peak) {
+            this.tps = tps;
+            this.peak = peak;
         }
     }
 }
