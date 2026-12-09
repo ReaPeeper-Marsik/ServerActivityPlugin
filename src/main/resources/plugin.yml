@@ -11,3 +11,4 @@ permissions:
   serveractivity.admin:
     description: Allows managing ServerActivityPlugin webhook
     default: op
+server-address: ""
