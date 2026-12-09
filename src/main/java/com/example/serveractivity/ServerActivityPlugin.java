@@ -51,6 +51,10 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     @Override
     public void onEnable() {
         saveDefaultConfig();
+        getConfig().addDefault("server-address", "");
+        getConfig().options().copyDefaults(true);
+        saveConfig();
+
         this.lastSnapshot = null;
         this.peakOnline = 0;
         this.joinCount = 0;
@@ -202,12 +206,27 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         return List.of();
     }
 
+    private String resolveServerAddress() {
+        String configured = getConfig().getString("server-address", "").trim();
+        if (!configured.isEmpty()) {
+            return "`" + configured + "`";
+        }
+
+        String ip = Bukkit.getIp().trim();
+        int port = Bukkit.getPort();
+        if (ip.isEmpty()) {
+            return "port `" + port + "`";
+        }
+        String combined = (port == 25565) ? ip : ip + ":" + port;
+        return "`" + combined + "`";
+    }
+
     private void sendSleepingCardSync() {
         String url = getConfig().getString("webhook-url", "").trim();
         if (!isValidWebhookUrl(url)) {
             return;
         }
-        String snapshot = "SLEEPING_SHUTDOWN";
+        String snapshot = "SLEEPING_SHUTDOWN:" + resolveServerAddress();
         if (snapshot.equals(this.lastSnapshot)) {
             return;
         }
@@ -216,6 +235,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         int maxPlayers = Bukkit.getMaxPlayers();
         long epochSec = Instant.now().getEpochSecond();
         String description = "***Server is sleeping*** (`0/" + maxPlayers + "`)\n"
+                + "**IP:** " + resolveServerAddress() + "\n"
                 + "*Updated:* <t:" + epochSec + ":R>\n"
                 + "**Peak online:** `" + this.peakOnline + "` | **Joins:** `" + this.joinCount + "` (`" + this.sessionPlayers.size() + "` unique)\n"
                 + "**Last activity:** " + this.lastActivity + "\n\n"
@@ -251,8 +271,9 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         long usedMb = (rt.totalMemory() - rt.freeMemory()) / (1024L * 1024L);
         long maxMb = rt.maxMemory() / (1024L * 1024L);
 
+        String address = resolveServerAddress();
         String bucket = (online == 0) ? "EMPTY" : "PLAYERS";
-        String snapshot = bucket + ":" + online + "/" + maxPlayers + ":" + String.join(",", onlineNames)
+        String snapshot = bucket + ":" + online + "/" + maxPlayers + ":" + address + ":" + String.join(",", onlineNames)
                 + ":peak=" + this.peakOnline + ":joins=" + this.joinCount + ":uniq=" + this.sessionPlayers.size()
                 + ":act=" + this.lastActivity + ":tps=" + tps + ":ram=" + usedMb;
 
@@ -287,6 +308,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         }
 
         String description = statusBlock + "\n"
+                + "**IP:** " + address + "\n"
                 + "*Updated:* <t:" + epochSec + ":R>\n"
                 + "**TPS:** `" + tps + "` | **RAM:** `" + usedMb + "/" + maxMb + " MB`\n"
                 + "**Peak online:** `" + this.peakOnline + "` | **Joins:** `" + this.joinCount + "` (`" + this.sessionPlayers.size() + "` unique)\n"
