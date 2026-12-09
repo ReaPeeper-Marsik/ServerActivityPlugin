@@ -6,6 +6,8 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.bukkit.Bukkit;
 import org.bukkit.command.Command;
@@ -24,16 +26,24 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
     private static final int COLOR_ONLINE = 0x2ECC71;
     private static final int COLOR_SLEEPING = 0x5865F2;
+    private static final int COLOR_OFFLINE = 0xE74C3C;
+    private static final Pattern MESSAGE_ID_PATTERN = Pattern.compile("\"id\"\\s*:\\s*\"(\\d+)\"");
 
     private HttpClient httpClient;
     private BukkitTask periodicTask;
     private BukkitTask eventDebounceTask;
     private String lastSnapshot = null;
+    private String lastMessageId = null;
 
     @Override
     public void onEnable() {
         saveDefaultConfig();
         this.lastSnapshot = null;
+        this.lastMessageId = getConfig().getString("last-message-id", "").trim();
+        if (this.lastMessageId.isEmpty()) {
+            this.lastMessageId = null;
+        }
+
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(5))
                 .build();
@@ -45,12 +55,14 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             getCommand("activity").setTabCompleter(this);
         }
 
+        sendLifecycleCard("ONLINE");
         schedulePeriodicTask();
     }
 
     @Override
     public void onDisable() {
         cancelTasks();
+        sendLifecycleCardSync("OFFLINE");
     }
 
     private void cancelTasks() {
@@ -99,9 +111,11 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
         if (args.length == 1 && args[0].equalsIgnoreCase("reload")) {
             getConfig().set("webhook-url", "");
+            getConfig().set("last-message-id", "");
             saveConfig();
             this.lastSnapshot = null;
-            sender.sendMessage("§eВебхук удалён. Отправка остановлена до /" + label + " load <webhook>.");
+            this.lastMessageId = null;
+            sender.sendMessage("§eВебхук и ID сообщения удалены. Отправка остановлена до /" + label + " load <webhook>.");
             return true;
         }
 
@@ -113,8 +127,10 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
                 return true;
             }
             getConfig().set("webhook-url", newUrl);
+            getConfig().set("last-message-id", "");
             saveConfig();
             this.lastSnapshot = null;
+            this.lastMessageId = null;
             schedulePeriodicTask();
             tickStatus();
             sender.sendMessage("§aВебхук сохранён, статус отправлен.");
@@ -138,9 +154,45 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         return List.of();
     }
 
+    private void sendLifecycleCard(String state) {
+        String url = getConfig().getString("webhook-url", "").trim();
+        if (!isValidWebhookUrl(url)) {
+            return;
+        }
+        if (state.equals(this.lastSnapshot)) {
+            return;
+        }
+        this.lastSnapshot = state;
+
+        int maxPlayers = Bukkit.getMaxPlayers();
+        String description = "ONLINE".equals(state)
+                ? "***Server is online*** (`0/" + maxPlayers + "`)"
+                : "***Server went offline*** (`0/" + maxPlayers + "`)";
+        int color = "ONLINE".equals(state) ? COLOR_ONLINE : COLOR_OFFLINE;
+
+        String json = buildEmbedJson("**Server Activity**", description, color);
+        upsertWebhookMessageAsync(url, json);
+    }
+
+    private void sendLifecycleCardSync(String state) {
+        String url = getConfig().getString("webhook-url", "").trim();
+        if (!isValidWebhookUrl(url)) {
+            return;
+        }
+        if (state.equals(this.lastSnapshot)) {
+            return;
+        }
+        this.lastSnapshot = state;
+
+        int maxPlayers = Bukkit.getMaxPlayers();
+        String description = "***Server went offline*** (`0/" + maxPlayers + "`)";
+        String json = buildEmbedJson("**Server Activity**", description, COLOR_OFFLINE);
+        upsertWebhookMessageSync(url, json);
+    }
+
     private void tickStatus() {
         String url = getConfig().getString("webhook-url", "").trim();
-        if (url.isEmpty() || url.contains("ВСТАВЬ_ССЫЛКУ")) {
+        if (!isValidWebhookUrl(url)) {
             return;
         }
 
@@ -150,9 +202,13 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
                 .collect(Collectors.toList());
 
         int online = onlineNames.size();
+        int maxPlayers = Bukkit.getMaxPlayers();
         boolean isSleeping = (online == 0);
 
-        String snapshot = isSleeping ? "SLEEPING" : String.join(",", onlineNames);
+        String snapshot = isSleeping
+                ? "SLEEPING:" + maxPlayers
+                : "ONLINE:" + maxPlayers + ":" + String.join(",", onlineNames);
+
         if (snapshot.equals(this.lastSnapshot)) {
             return;
         }
@@ -164,35 +220,120 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
         if (isSleeping) {
             color = COLOR_SLEEPING;
-            description = "***Server is sleeping*** (`0/20`)";
+            description = "***Server is sleeping*** (`0/" + maxPlayers + "`)";
         } else {
             color = COLOR_ONLINE;
             String playersList = onlineNames.stream()
                     .map(name -> "`" + name + "`")
                     .collect(Collectors.joining("\n"));
 
-            description = "***Online Players:*** `" + online + "/10000`\n"
+            description = "***Online Players:*** `" + online + "/" + maxPlayers + "`\n"
                     + "__*Who is:*__\n"
                     + playersList;
         }
 
-        String json = "{\"embeds\":[{"
+        String json = buildEmbedJson(title, description, color);
+        upsertWebhookMessageAsync(url, json);
+    }
+
+    private boolean isValidWebhookUrl(String url) {
+        return !url.isEmpty()
+                && !url.contains("ВСТАВЬ_ССЫЛКУ")
+                && (url.startsWith("https://discord.com/api/webhooks/")
+                || url.startsWith("https://discordapp.com/api/webhooks/"));
+    }
+
+    private String buildEmbedJson(String title, String description, int color) {
+        return "{\"embeds\":[{"
                 + "\"title\":\"" + escapeJson(title) + "\","
                 + "\"description\":\"" + escapeJson(description) + "\","
                 + "\"color\":" + color
                 + "}]}";
-
-        sendWebhookAsync(url, json);
     }
 
-    private void sendWebhookAsync(String url, String json) {
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(url))
+    private void upsertWebhookMessageAsync(String webhookUrl, String json) {
+        if (this.lastMessageId != null && !this.lastMessageId.isEmpty()) {
+            HttpRequest patchRequest = HttpRequest.newBuilder()
+                    .uri(URI.create(webhookUrl + "/messages/" + this.lastMessageId))
+                    .header("Content-Type", "application/json")
+                    .method("PATCH", HttpRequest.BodyPublishers.ofString(json))
+                    .build();
+
+            httpClient.sendAsync(patchRequest, HttpResponse.BodyHandlers.ofString())
+                    .thenAccept(resp -> {
+                        if (resp.statusCode() == 404) {
+                            this.lastMessageId = null;
+                            saveMessageId("");
+                            createWebhookMessageAsync(webhookUrl, json);
+                        }
+                    });
+            return;
+        }
+        createWebhookMessageAsync(webhookUrl, json);
+    }
+
+    private void createWebhookMessageAsync(String webhookUrl, String json) {
+        String waitUrl = webhookUrl.contains("?") ? webhookUrl + "&wait=true" : webhookUrl + "?wait=true";
+        HttpRequest postRequest = HttpRequest.newBuilder()
+                .uri(URI.create(waitUrl))
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(json))
                 .build();
 
-        httpClient.sendAsync(request, HttpResponse.BodyHandlers.discarding());
+        httpClient.sendAsync(postRequest, HttpResponse.BodyHandlers.ofString())
+                .thenAccept(resp -> {
+                    if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
+                        String id = extractMessageId(resp.body());
+                        if (id != null && !id.isEmpty()) {
+                            this.lastMessageId = id;
+                            saveMessageId(id);
+                        }
+                    }
+                });
+    }
+
+    private void upsertWebhookMessageSync(String webhookUrl, String json) {
+        try {
+            if (this.lastMessageId != null && !this.lastMessageId.isEmpty()) {
+                HttpRequest patchRequest = HttpRequest.newBuilder()
+                        .uri(URI.create(webhookUrl + "/messages/" + this.lastMessageId))
+                        .header("Content-Type", "application/json")
+                        .timeout(Duration.ofSeconds(3))
+                        .method("PATCH", HttpRequest.BodyPublishers.ofString(json))
+                        .build();
+
+                HttpResponse<String> patchResp = httpClient.send(patchRequest, HttpResponse.BodyHandlers.ofString());
+                if (patchResp.statusCode() != 404) {
+                    return;
+                }
+            }
+
+            String waitUrl = webhookUrl.contains("?") ? webhookUrl + "&wait=true" : webhookUrl + "?wait=true";
+            HttpRequest postRequest = HttpRequest.newBuilder()
+                    .uri(URI.create(waitUrl))
+                    .header("Content-Type", "application/json")
+                    .timeout(Duration.ofSeconds(3))
+                    .POST(HttpRequest.BodyPublishers.ofString(json))
+                    .build();
+
+            httpClient.send(postRequest, HttpResponse.BodyHandlers.ofString());
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void saveMessageId(String id) {
+        Bukkit.getScheduler().runTask(this, () -> {
+            getConfig().set("last-message-id", id);
+            saveConfig();
+        });
+    }
+
+    private String extractMessageId(String responseBody) {
+        if (responseBody == null) {
+            return null;
+        }
+        Matcher matcher = MESSAGE_ID_PATTERN.matcher(responseBody);
+        return matcher.find() ? matcher.group(1) : null;
     }
 
     private String escapeJson(String s) {
