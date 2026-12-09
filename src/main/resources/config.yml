@@ -1,2 +1,3 @@
-webhook-url: "ВСТАВЬ_ССЫЛКУ_ВЕБХУКА_DISCORD"
+webhook-url: "PASTE HERE WEBHOOK"
 interval-seconds: 60
+heartbeat-seconds: 300   # 0 = off, minimum 60
