@@ -55,6 +55,7 @@ import org.bukkit.scheduler.BukkitTask;
  *  - Main thread: reads Bukkit state, builds immutable snapshots, hands them to the worker.
  *  - Worker thread ("ServerActivity-Discord"): the ONLY place that talks to Discord and the only
  *    writer of the message IDs. Requests are strictly serialized, pending updates are coalesced.
+ *  - On shutdown the worker is stopped first, then both offline cards are sent in parallel.
  *  - Bukkit config is touched only from the main thread.
  *
  * Source is ASCII-only on purpose (independent from the compiler's file encoding).
@@ -68,7 +69,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
     private static final String ADMIN_PERMISSION = "serveractivity.admin";
     private static final String HIDE_PERMISSION = "serveractivity.hide";
-    private static final String USER_AGENT = "ServerActivity/2.0 (Bukkit plugin)";
+    private static final String USER_AGENT = "ServerActivity/2.1.0 (Bukkit plugin)";
 
     private static final String DEFAULT_OFFLINE_TEXT = "Server is sleeping or offline";
     private static final String DEFAULT_OFFLINE_NOTE =
@@ -208,17 +209,43 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         }
 
         // Nobody else sends now, so the offline cards are guaranteed to be the last writes.
-        // The whole shutdown is limited by SHUTDOWN_BUDGET_MILLIS; the main card goes first.
+        // Both cards are sent at the same time; the whole shutdown is limited by SHUTDOWN_BUDGET_MILLIS.
         if (this.httpClient != null && isValidWebhookUrl(this.webhookUrl)) {
-            deliverStatus(new Status(false, Bukkit.getMaxPlayers(), List.of()), SHUTDOWN_TIMEOUT, deadline);
-            if (this.infoEnabled) {
-                deliverInfo(new Info(Double.NaN, this.peakToday, this.peakAllTime), false, SHUTDOWN_TIMEOUT, deadline);
-            }
+            sendOfflineCards(deadline);
         }
 
         // Release the HTTP client's own threads/connections (matters for plugin reloads).
         if (this.httpClient != null) {
             this.httpClient.shutdownNow();
+        }
+    }
+
+    /** Sends the red main card on this thread and the grey info card on a short-lived helper thread, at the same time. */
+    private void sendOfflineCards(long deadline) {
+        final Status offlineStatus = new Status(false, Bukkit.getMaxPlayers(), List.of());
+
+        Thread infoThread = null;
+        if (this.infoEnabled) {
+            final Info offlineInfo = new Info(Double.NaN, this.peakToday, this.peakAllTime);
+            infoThread = new Thread(
+                    () -> deliverInfo(offlineInfo, false, SHUTDOWN_TIMEOUT, deadline),
+                    "ServerActivity-Shutdown");
+            infoThread.setDaemon(true);
+            infoThread.start();
+        }
+
+        deliverStatus(offlineStatus, SHUTDOWN_TIMEOUT, deadline);
+
+        if (infoThread != null) {
+            try {
+                infoThread.join(Math.max(1L, deadline - System.currentTimeMillis()));
+                if (infoThread.isAlive()) {
+                    infoThread.interrupt(); // out of time
+                }
+            } catch (InterruptedException e) {
+                infoThread.interrupt();
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
@@ -469,6 +496,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
     private boolean isHidden(Player player, Collection<? extends Player> online) {
         // NOTE: serveractivity.hide must be declared with "default: false" in plugin.yml, otherwise OPs count as hidden.
+        // With a permissions plugin, a wildcard (*) may still grant it: set serveractivity.hide to false for those players.
         if (player.hasPermission(HIDE_PERMISSION)) {
             return true;
         }
@@ -661,7 +689,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     // ------------------------------------------------------------------ main thread: collect state
 
     private void tickStatus(boolean force) {
-        if (this.shuttingDown || !isEnabled() || !isValidWebhookUrl(this.webhookUrl)) {
+        if (this.shuttingDown || !isEnabled()) {
             return;
         }
 
@@ -674,7 +702,12 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         }
         names.sort(String.CASE_INSENSITIVE_ORDER);
 
+        // Peaks (and the midnight reset) are tracked even when no webhook is configured.
         updatePeak(names.size());
+
+        if (!isValidWebhookUrl(this.webhookUrl)) {
+            return;
+        }
 
         boolean queued = false;
 
@@ -1155,7 +1188,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         return target == Target.STATUS ? this.statusMessageId : this.infoMessageId;
     }
 
-    /** Updates the in-memory ID and the file (null = forget). Worker thread, or main thread after the worker stopped. */
+    /** Updates the in-memory ID and the file (null = forget). Worker thread, or a shutdown thread after the worker stopped. */
     private void setMessageId(Target target, String id) {
         if (target == Target.STATUS) {
             this.statusMessageId = id;
