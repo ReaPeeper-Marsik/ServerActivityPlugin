@@ -17,10 +17,17 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -51,8 +58,12 @@ import org.bukkit.scheduler.BukkitTask;
  *  - STATUS: online/offline, players, banner
  *  - INFO:   server IP, version, peak players (today / all-time), TPS and RAM
  *
+ * Optional join announcements go to a SECOND webhook (announce-webhook). A player is announced
+ * only after staying online for min-playtime-seconds; rapid re-joins block the nick temporarily.
+ *
  * Threading model:
- *  - Main thread: reads Bukkit state, builds immutable snapshots, hands them to the worker.
+ *  - Main thread: reads Bukkit state, owns all announcement state, builds immutable snapshots,
+ *    hands them to the worker.
  *  - Worker thread ("ServerActivity-Discord"): the ONLY place that talks to Discord and the only
  *    writer of the message IDs. Requests are strictly serialized, pending updates are coalesced.
  *  - On shutdown the worker is stopped first, then both offline cards are sent in parallel.
@@ -69,7 +80,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
     private static final String ADMIN_PERMISSION = "serveractivity.admin";
     private static final String HIDE_PERMISSION = "serveractivity.hide";
-    private static final String USER_AGENT = "ServerActivity/3.1.0 (Bukkit plugin)";
+    private static final String USER_AGENT = "ServerActivity/3.2.0 (Bukkit plugin)";
 
     private static final String DEFAULT_OFFLINE_TEXT = "Server is sleeping or offline";
     private static final String DEFAULT_OFFLINE_NOTE =
@@ -77,6 +88,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
     private static final long JOIN_QUIT_DEBOUNCE_TICKS = 40L; // 2s: gives vanish plugins time to hide a joining player
     private static final int MAX_LIST_CHARS = 3500;           // embed description limit is 4096
+    private static final int MAX_ANNOUNCE_LIST_CHARS = 1500;  // message content limit is 2000
     private static final int MAX_IMAGE_URL_LENGTH = 2048;
     private static final int MAX_SERVER_IP_LENGTH = 100;
     private static final double BYTES_PER_GB = 1024.0 * 1024.0 * 1024.0;
@@ -90,6 +102,8 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     private static final Pattern DIGITS = Pattern.compile("\\d+");
     // host or IPv4, optional :port. Letters, digits, dots and hyphens only -> safe to put into the card.
     private static final Pattern SERVER_IP_PATTERN = Pattern.compile("^[A-Za-z0-9][A-Za-z0-9.-]*(?::\\d{1,5})?$");
+    // Minecraft nicknames. Anything else is never put into a Discord message.
+    private static final Pattern MC_NAME_PATTERN = Pattern.compile("^[A-Za-z0-9_]{1,16}$");
 
     /** Which of the two Discord messages a request is about. */
     private enum Target { STATUS, INFO }
@@ -101,15 +115,25 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     private BukkitTask periodicTask;                     // main thread only
     private BukkitTask eventDebounceTask;                // main thread only
     private BukkitTask startupTask;                      // main thread only
+    private BukkitTask announceTask;                     // main thread only
     private String lastKey;                              // main thread only
     private String lastInfoKey;                          // main thread only
     private ZoneId zone = ZoneId.systemDefault();        // main thread only
     private LocalDate peakDate = null;                   // main thread only
 
+    // ---- join announcement state (main thread only) ----
+    private final Map<String, Session> sessions = new HashMap<>();          // lowercase name -> current join
+    private final Map<String, Deque<Long>> joinHistory = new HashMap<>();   // lowercase name -> recent join times (millis)
+    private final Map<String, Long> blockedUntil = new HashMap<>();         // lowercase name -> epoch millis
+    private final Set<String> pendingAnnounce = new LinkedHashSet<>();      // verified nicks waiting for the batch
+    private long lastAnnounceAt = 0L;
+    private long sessionCounter = 0L;
+
     private volatile boolean shuttingDown = false;
     private volatile String webhookUrl = "";             // written by main thread, read by worker
-    private volatile String statusMessageId = null;      // written by worker (and by main after worker stopped)
-    private volatile String infoMessageId = null;        // written by worker (and by main after worker stopped)
+    private volatile String announceUrl = "";            // written by main thread only
+    private volatile String statusMessageId = null;      // written by worker (and by shutdown threads after worker stopped)
+    private volatile String infoMessageId = null;        // written by worker (and by shutdown threads after worker stopped)
     private volatile Status latest = null;               // last status to show
     private volatile Info latestInfo = null;             // last info snapshot (TPS, peaks)
     private volatile long notBefore = 0L;                // rate-limit / backoff deadline (epoch millis)
@@ -132,6 +156,29 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     private volatile String versionText = "";
     private volatile int peakToday = 0;
     private volatile int peakAllTime = 0;
+
+    // announcement settings (main thread only, read in loadSettings)
+    private int annMinPlaytimeSec = 60;
+    private int annBatchSec = 10;
+    private int annMinGapSec = 300;
+    private int annRapidLimit = 3;
+    private int annRapidWindowSec = 10;
+    private int annChurnLimit = 5;
+    private int annChurnWindowSec = 60;
+    private int annBlockSec = 600;
+
+    /** One join of one player. A check only counts if its session is still the current one. */
+    private static final class Session {
+        final UUID uuid;
+        final String name;
+        final long id;
+
+        Session(UUID uuid, String name, long id) {
+            this.uuid = uuid;
+            this.name = name;
+            this.id = id;
+        }
+    }
 
     // ------------------------------------------------------------------ lifecycle
 
@@ -262,6 +309,10 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             this.eventDebounceTask.cancel();
             this.eventDebounceTask = null;
         }
+        if (this.announceTask != null) {
+            this.announceTask.cancel();
+            this.announceTask = null;
+        }
     }
 
     private void schedulePeriodicTask() {
@@ -292,8 +343,8 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     }
 
     /**
-     * Reads texts, banners, server IP, time zone and info-card options from config.yml (main thread only).
-     * Missing, empty or invalid banner / IP = not shown (old configs keep working as before).
+     * Reads texts, banners, server IP, time zone, info-card and announcement options from config.yml (main thread only).
+     * Missing, empty or invalid values = feature off (old configs keep working as before).
      */
     private void loadSettings() {
         String text = getConfig().getString("offline-text", "");
@@ -312,6 +363,16 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         this.showPeak = getConfig().getBoolean("info-card.show-peak", true);
         this.showAllTimePeak = getConfig().getBoolean("info-card.show-all-time-peak", true);
         this.showPerformance = getConfig().getBoolean("info-card.show-performance", true);
+
+        this.annMinPlaytimeSec = Math.max(0, getConfig().getInt("announce.min-playtime-seconds", 60));
+        this.annBatchSec = Math.max(1, getConfig().getInt("announce.batch-seconds", 10));
+        this.annMinGapSec = Math.max(0, getConfig().getInt("announce.min-gap-seconds", 300));
+        this.annRapidLimit = Math.max(2, getConfig().getInt("announce.rapid-join-limit", 3));
+        this.annRapidWindowSec = Math.max(1, getConfig().getInt("announce.rapid-window-seconds", 10));
+        this.annChurnLimit = Math.max(2, getConfig().getInt("announce.churn-join-limit", 5));
+        this.annChurnWindowSec = Math.max(1, getConfig().getInt("announce.churn-window-seconds", 60));
+        this.annBlockSec = Math.max(0, getConfig().getInt("announce.block-seconds", 600));
+        this.announceUrl = readAnnounceWebhook();
 
         loadZone();
     }
@@ -353,6 +414,19 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         }
         if (!isValidServerIp(value)) {
             getLogger().warning("Ignoring 'server-ip': expected a host name or IPv4 address with an optional :port.");
+            return "";
+        }
+        return value;
+    }
+
+    private String readAnnounceWebhook() {
+        String value = getConfig().getString("announce-webhook", "");
+        value = value == null ? "" : value.trim();
+        if (value.isEmpty()) {
+            return "";
+        }
+        if (!isValidWebhookUrl(value)) {
+            getLogger().warning("Ignoring 'announce-webhook': expected a https://discord.com/api/webhooks/ URL.");
             return "";
         }
         return value;
@@ -475,11 +549,18 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     @EventHandler(priority = EventPriority.MONITOR)
     public void onPlayerJoin(PlayerJoinEvent event) {
         scheduleInstantUpdate();
+        trackJoinForAnnouncement(event.getPlayer());
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onPlayerQuit(PlayerQuitEvent event) {
         scheduleInstantUpdate();
+        Player player = event.getPlayer();
+        String key = player.getName().toLowerCase(Locale.ROOT);
+        Session session = this.sessions.get(key);
+        if (session != null && session.uuid.equals(player.getUniqueId())) {
+            this.sessions.remove(key); // left before the minute was over: nothing to announce
+        }
     }
 
     private void scheduleInstantUpdate() {
@@ -490,6 +571,208 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             this.eventDebounceTask.cancel();
         }
         this.eventDebounceTask = Bukkit.getScheduler().runTaskLater(this, () -> tickStatus(false), JOIN_QUIT_DEBOUNCE_TICKS);
+    }
+
+    // ------------------------------------------------------------------ join announcements (main thread only)
+
+    /**
+     * Called on every join. Blocks the nick if it joins too often, otherwise starts a new session:
+     * after min-playtime-seconds the session is checked and, if the player is still online, announced.
+     */
+    private void trackJoinForAnnouncement(Player player) {
+        if (this.shuttingDown || !isEnabled() || !isValidWebhookUrl(this.announceUrl)) {
+            return;
+        }
+        String name = player.getName();
+        String key = name.toLowerCase(Locale.ROOT);
+        long now = System.currentTimeMillis();
+
+        Long until = this.blockedUntil.get(key);
+        if (until != null && now < until) {
+            return; // blocked for join spam: never announced until the block expires
+        }
+
+        Deque<Long> history = this.joinHistory.computeIfAbsent(key, k -> new ArrayDeque<>());
+        history.addLast(now);
+        long keep = Math.max(this.annRapidWindowSec, this.annChurnWindowSec) * 1000L;
+        while (!history.isEmpty() && now - history.peekFirst() > keep) {
+            history.pollFirst();
+        }
+
+        int rapid = countSince(history, now - this.annRapidWindowSec * 1000L);
+        int churn = countSince(history, now - this.annChurnWindowSec * 1000L);
+        if (rapid >= this.annRapidLimit || churn >= this.annChurnLimit) {
+            this.blockedUntil.put(key, now + this.annBlockSec * 1000L);
+            this.sessions.remove(key);
+            this.pendingAnnounce.removeIf(n -> n.equalsIgnoreCase(name));
+            getLogger().warning("Join announcements paused for '" + name + "' for " + this.annBlockSec
+                    + "s: too many joins in a short time.");
+            return;
+        }
+
+        long id = ++this.sessionCounter;
+        this.sessions.put(key, new Session(player.getUniqueId(), name, id));
+        // Playtime is counted from this join. A later re-join creates a new session and makes this check outdated.
+        Bukkit.getScheduler().runTaskLater(this, () -> verifyPlaytime(key, id), this.annMinPlaytimeSec * 20L);
+    }
+
+    private static int countSince(Deque<Long> history, long since) {
+        int n = 0;
+        for (long t : history) {
+            if (t >= since) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    /** Runs min-playtime-seconds after a join. Announces the player only if this session is still current and they are still online. */
+    private void verifyPlaytime(String key, long id) {
+        Session session = this.sessions.get(key);
+        if (this.shuttingDown || session == null || session.id != id) {
+            return; // left, re-joined or was blocked since: this check is outdated
+        }
+        this.sessions.remove(key);
+
+        Player player = Bukkit.getPlayer(session.uuid);
+        if (player == null || !player.isOnline()) {
+            return;
+        }
+        if (isHidden(player, Bukkit.getOnlinePlayers())) {
+            return; // hidden / vanished players are never announced
+        }
+        this.pendingAnnounce.add(session.name);
+        scheduleAnnounceBatch(this.annBatchSec * 20L);
+    }
+
+    /** The first verified player opens a batch window; everyone verified inside it goes into one message. */
+    private void scheduleAnnounceBatch(long delayTicks) {
+        if (this.announceTask != null) {
+            return;
+        }
+        this.announceTask = Bukkit.getScheduler().runTaskLater(this, this::flushAnnouncements, Math.max(1L, delayTicks));
+    }
+
+    private void flushAnnouncements() {
+        this.announceTask = null;
+        if (this.shuttingDown || this.pendingAnnounce.isEmpty()) {
+            return;
+        }
+        if (!isValidWebhookUrl(this.announceUrl)) {
+            this.pendingAnnounce.clear();
+            return;
+        }
+
+        long now = System.currentTimeMillis();
+        long readyAt = this.lastAnnounceAt + this.annMinGapSec * 1000L;
+        if (now < readyAt) {
+            // Too soon after the last message: wait, names keep collecting in pendingAnnounce.
+            scheduleAnnounceBatch(millisToTicks(readyAt - now));
+            return;
+        }
+
+        List<String> names = new ArrayList<>();
+        for (String name : this.pendingAnnounce) {
+            if (MC_NAME_PATTERN.matcher(name).matches()) {
+                names.add(name);
+            }
+        }
+        this.pendingAnnounce.clear();
+        if (names.isEmpty()) {
+            return;
+        }
+
+        this.lastAnnounceAt = now;
+        String text = buildAnnounceText(names);
+        String url = this.announceUrl;
+        ScheduledThreadPoolExecutor w = this.worker;
+        if (w == null) {
+            return;
+        }
+        try {
+            w.execute(() -> postAnnouncement(url, text));
+        } catch (RejectedExecutionException ignored) {
+        }
+    }
+
+    private static long millisToTicks(long millis) {
+        return Math.max(1L, (millis + 49L) / 50L);
+    }
+
+    /** "@here X joined the server" or "@here Players joined: A, B, C" (with "and N more" if the list is too long). */
+    private static String buildAnnounceText(List<String> names) {
+        if (names.size() == 1) {
+            return "@here " + names.get(0) + " joined the server";
+        }
+        StringBuilder list = new StringBuilder();
+        int shown = 0;
+        for (String name : names) {
+            String part = (shown == 0 ? "" : ", ") + name;
+            if (list.length() + part.length() > MAX_ANNOUNCE_LIST_CHARS) {
+                break;
+            }
+            list.append(part);
+            shown++;
+        }
+        String text = "@here Players joined: " + list;
+        if (shown < names.size()) {
+            text += " and " + (names.size() - shown) + " more";
+        }
+        return text;
+    }
+
+    /** Removes expired blocks and old join records so the maps don't grow forever. Main thread. */
+    private void pruneAnnounceState() {
+        long now = System.currentTimeMillis();
+        this.blockedUntil.values().removeIf(until -> until <= now);
+        long keep = Math.max(this.annRapidWindowSec, this.annChurnWindowSec) * 1000L;
+        this.joinHistory.values().forEach(history -> {
+            while (!history.isEmpty() && now - history.peekFirst() > keep) {
+                history.pollFirst();
+            }
+        });
+        this.joinHistory.values().removeIf(Deque::isEmpty);
+    }
+
+    /** Drops everything that is waiting to be announced (used when the announce channel is removed). */
+    private void clearPendingAnnouncements() {
+        this.pendingAnnounce.clear();
+        this.sessions.clear();
+        if (this.announceTask != null) {
+            this.announceTask.cancel();
+            this.announceTask = null;
+        }
+    }
+
+    /** Runs on the worker thread: one POST with a single @here mention allowed. */
+    private void postAnnouncement(String url, String text) {
+        if (this.httpClient == null || !isValidWebhookUrl(url)) {
+            return;
+        }
+        JsonArray parse = new JsonArray();
+        parse.add("everyone"); // "everyone" also covers @here
+        JsonObject allowedMentions = new JsonObject();
+        allowedMentions.add("parse", parse);
+
+        JsonObject root = new JsonObject();
+        root.addProperty("content", text);
+        root.add("allowed_mentions", allowedMentions);
+
+        try {
+            HttpResponse<String> resp = this.httpClient.send(
+                    request("POST", createUri(url), root.toString(), REQUEST_TIMEOUT),
+                    HttpResponse.BodyHandlers.ofString());
+            int code = resp.statusCode();
+            if (code < 200 || code >= 300) {
+                String body = resp.body() == null ? "" : resp.body();
+                getLogger().warning("Join announcement failed: HTTP " + code + " "
+                        + body.substring(0, Math.min(body.length(), 200)));
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt(); // only happens while stopping
+        } catch (IOException | RuntimeException e) {
+            getLogger().warning("Join announcement request failed: " + e);
+        }
     }
 
     // ------------------------------------------------------------------ visibility
@@ -550,6 +833,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
                     + ", offline " + onOff(this.offlineBannerUrl) + ".");
             sender.sendMessage("\u00a77Server IP: " + (this.serverIp.isEmpty() ? "not set" : this.serverIp) + ".");
             sender.sendMessage("\u00a77Info card: " + (this.infoEnabled ? "on" : "off") + ".");
+            sender.sendMessage("\u00a77Join announcements: " + (isValidWebhookUrl(this.announceUrl) ? "on" : "off") + ".");
             if (isValidWebhookUrl(this.webhookUrl)) {
                 tickStatus(true);
                 sender.sendMessage("\u00a7aConfig reloaded, status cards update queued.");
@@ -561,6 +845,10 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
         if (args.length >= 1 && args[0].equalsIgnoreCase("ip")) {
             return handleIpCommand(sender, label, args);
+        }
+
+        if (args.length >= 1 && args[0].equalsIgnoreCase("ann")) {
+            return handleAnnCommand(sender, label, args);
         }
 
         if (args.length == 1 && args[0].equalsIgnoreCase("clear")) {
@@ -598,7 +886,48 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             return true;
         }
 
-        sender.sendMessage("\u00a7eUsage: /" + label + " <update|reload|clear|ip <address|clear>|load <webhook>>");
+        sender.sendMessage("\u00a7eUsage: /" + label + " <update|reload|clear|ip <address|clear>|ann <webhook|clear>|load <webhook>>");
+        return true;
+    }
+
+    /** /activity ann               -> show whether join announcements are on
+     *  /activity ann <webhook>     -> save the #general webhook (console only, the URL contains a secret)
+     *  /activity ann clear         -> turn announcements off and remove the webhook */
+    private boolean handleAnnCommand(CommandSender sender, String label, String[] args) {
+        if (args.length == 1) {
+            sender.sendMessage(isValidWebhookUrl(this.announceUrl)
+                    ? "\u00a7aJoin announcements: on."
+                    : "\u00a7eJoin announcements: off. Set a channel from the console: /" + label + " ann <webhook>");
+            return true;
+        }
+        if (args.length != 2) {
+            sender.sendMessage("\u00a7eUsage: /" + label + " ann <webhook|clear>");
+            return true;
+        }
+
+        String value = args[1].trim();
+        if (value.equalsIgnoreCase("clear") || value.equalsIgnoreCase("off")) {
+            getConfig().set("announce-webhook", "");
+            saveConfig();
+            this.announceUrl = "";
+            clearPendingAnnouncements();
+            sender.sendMessage("\u00a7eJoin announcements turned off, channel removed.");
+            return true;
+        }
+
+        if (sender instanceof Player) {
+            // The webhook URL contains a secret token; do not put it into chat/command logs.
+            sender.sendMessage("\u00a7cFor security reasons run this command from the server console.");
+            return true;
+        }
+        if (!isValidWebhookUrl(value)) {
+            sender.sendMessage("\u00a7cInvalid URL. Expected a https://discord.com/api/webhooks/<id>/<token> URL.");
+            return true;
+        }
+        getConfig().set("announce-webhook", value);
+        saveConfig();
+        this.announceUrl = value;
+        sender.sendMessage("\u00a7aJoin announcements saved and turned on.");
         return true;
     }
 
@@ -653,7 +982,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         }
         if (args.length == 1) {
             String prefix = args[0].toLowerCase(Locale.ROOT);
-            return List.of("update", "reload", "clear", "ip", "load").stream()
+            return List.of("update", "reload", "clear", "ip", "ann", "load").stream()
                     .filter(s -> s.startsWith(prefix))
                     .collect(Collectors.toList());
         }
@@ -663,6 +992,12 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         if (args.length == 2 && args[0].equalsIgnoreCase("ip")) {
             String prefix = args[1].toLowerCase(Locale.ROOT);
             return List.of("clear", "<address>").stream()
+                    .filter(s -> s.startsWith(prefix))
+                    .collect(Collectors.toList());
+        }
+        if (args.length == 2 && args[0].equalsIgnoreCase("ann")) {
+            String prefix = args[1].toLowerCase(Locale.ROOT);
+            return List.of("clear", "<webhook>").stream()
                     .filter(s -> s.startsWith(prefix))
                     .collect(Collectors.toList());
         }
@@ -704,6 +1039,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
         // Peaks (and the midnight reset) are tracked even when no webhook is configured.
         updatePeak(names.size());
+        pruneAnnounceState();
 
         if (!isValidWebhookUrl(this.webhookUrl)) {
             return;

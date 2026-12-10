@@ -1,11 +1,11 @@
 name: ServerActivity
-version: '3.1.0'
+version: '3.2.0'
 main: com.example.serveractivity.ServerActivityPlugin
 api-version: '26.3'
 commands:
   activity:
-    description: Manage the Discord status card
-    usage: /activity <update|reload|clear|ip <address|clear>|load <webhook>>
+    description: Manage the Discord status cards and join announcements
+    usage: /activity <update|reload|clear|ip <address|clear>|ann <webhook|clear>|load <webhook>>
     permission: serveractivity.admin
 permissions:
   serveractivity.admin:
