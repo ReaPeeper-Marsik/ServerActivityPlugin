@@ -699,27 +699,27 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         return Math.max(1L, (millis + 49L) / 50L);
     }
 
-    /** "@here X joined the server" or "@here Players joined: A, B, C" (with "and N more" if the list is too long). */
-    private static String buildAnnounceText(List<String> names) {
-        if (names.size() == 1) {
-            return "@here " + names.get(0) + " joined the server";
-        }
-        StringBuilder list = new StringBuilder();
-        int shown = 0;
-        for (String name : names) {
-            String part = (shown == 0 ? "" : ", ") + name;
-            if (list.length() + part.length() > MAX_ANNOUNCE_LIST_CHARS) {
-                break;
-            }
-            list.append(part);
-            shown++;
-        }
-        String text = "@here Players joined: " + list;
-        if (shown < names.size()) {
-            text += " and " + (names.size() - shown) + " more";
-        }
-        return text;
+    /** "@here `X` joined the server" or "@here Players joined: `A`, `B`" (with "and N more" if the list is too long). */
+private static String buildAnnounceText(List<String> names) {
+    if (names.size() == 1) {
+        return "@here `" + names.get(0) + "` joined the server";
     }
+    StringBuilder list = new StringBuilder();
+    int shown = 0;
+    for (String name : names) {
+        String part = (shown == 0 ? "" : ", ") + "`" + name + "`";
+        if (list.length() + part.length() > MAX_ANNOUNCE_LIST_CHARS) {
+            break;
+        }
+        list.append(part);
+        shown++;
+    }
+    String text = "@here Players joined: " + list;
+    if (shown < names.size()) {
+        text += " and " + (names.size() - shown) + " more";
+    }
+    return text;
+}
 
     /** Removes expired blocks and old join records so the maps don't grow forever. Main thread. */
     private void pruneAnnounceState() {
