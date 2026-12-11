@@ -91,7 +91,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
     private static final String ADMIN_PERMISSION = "serveractivity.admin";
     private static final String HIDE_PERMISSION = "serveractivity.hide";
-    private static final String USER_AGENT = "ServerActivity/3.2.4 (Bukkit plugin)";
+    private static final String USER_AGENT = "ServerActivity/3.2.5 (Bukkit plugin)";
 
     private static final String DEFAULT_OFFLINE_TEXT = "Server is sleeping or offline";
     private static final String DEFAULT_OFFLINE_NOTE =
@@ -118,9 +118,9 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     // Characters that would break Discord formatting; anything else is kept, so offline-mode and
     // Bedrock/Geyser nicknames still get announced. No mention risk: allowed_mentions.parse is always empty.
     private static final Pattern UNSAFE_NAME_CHARS = Pattern.compile("[`\\\\\\r\\n]");
-    // UltimateAirdrops console line, e.g. "[UltimateAirdrops] Airdrop with ID 4 has been succesfully summoned at ..."
-    private static final Pattern AIRDROP_SPAWN_LOG =
-            Pattern.compile("Airdrop with ID (\\d+) has been succ\\w+ summoned");
+    // UltimateAirdrops console line, e.g. "[UltimateAirdrops] Airdrop with ID 4 has been succesfully summoned at 1842 114 1816"
+    private static final Pattern AIRDROP_SPAWN_LOG = Pattern.compile(
+            "Airdrop with ID (\\d+) has been succ\\w+ summoned at (-?[0-9.]+) (-?[0-9.]+) (-?[0-9.]+)");
 
     /** Which of the two Discord messages a request is about. */
     private enum Target { STATUS, INFO }
@@ -805,25 +805,34 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     }
 
     /** Called from the logging thread: only hands the work over to the main thread. */
-    private void onAirdropLog(int airdropId) {
+    private void onAirdropLog(int airdropId, String x, String y, String z) {
         try {
-            Bukkit.getScheduler().runTask(this, () -> announceAirdrop(airdropId));
+            Bukkit.getScheduler().runTask(this, () -> announceAirdrop(airdropId, x, y, z));
         } catch (RuntimeException ignored) {
             // plugin is disabling: nothing to announce
         }
     }
 
-    /** Main thread. Sends "`Legendary` airdrop has spawned" to the announce channel. */
-    private void announceAirdrop(int airdropId) {
+    /** Main thread. Sends "`Legendary` airdrop has spawned at X, Y, Z" to the announce channel. */
+    private void announceAirdrop(int airdropId, String x, String y, String z) {
         if (this.shuttingDown || !isValidWebhookUrl(this.announceUrl)) {
             return;
         }
         String name = getConfig().getString("airdrop-names." + airdropId, "");
         name = name == null ? "" : UNSAFE_NAME_CHARS.matcher(name.trim()).replaceAll("");
+        String where = " at " + Math.round(parseCoord(x)) + ", " + Math.round(parseCoord(y)) + ", " + Math.round(parseCoord(z));
         String text = name.isEmpty()
-                ? "Airdrop #" + airdropId + " has spawned"
-                : "`" + name + "` airdrop has spawned";
+                ? "Airdrop #" + airdropId + " has spawned" + where
+                : "`" + name + "` airdrop has spawned" + where;
         postAnnouncement(this.announceUrl, text, true);
+    }
+
+    private static double parseCoord(String value) {
+        try {
+            return Double.parseDouble(value);
+        } catch (NumberFormatException e) {
+            return 0.0;
+        }
     }
 
     /** Receives every console line and picks out the airdrop spawn messages. Runs on any thread. */
@@ -843,7 +852,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             Matcher m = AIRDROP_SPAWN_LOG.matcher(event.getMessage().getFormattedMessage());
             if (m.find()) {
                 try {
-                    plugin.onAirdropLog(Integer.parseInt(m.group(1)));
+                    plugin.onAirdropLog(Integer.parseInt(m.group(1)), m.group(2), m.group(3), m.group(4));
                 } catch (NumberFormatException ignored) {
                 }
             }
