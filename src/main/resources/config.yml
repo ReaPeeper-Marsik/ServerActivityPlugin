@@ -33,11 +33,12 @@ banners:
 # Set it from the console: /activity ann <webhook>   Turn off: /activity ann clear
 announce-webhook: ""
 announce:
-  min-playtime-seconds: 60    # a player must stay this long before being announced
-  batch-seconds: 10           # verified joins within this window go into one message
-  min-gap-seconds: 300        # minimum time between two announcements
-  rapid-join-limit: 3         # this many joins within rapid-window-seconds -> nick blocked
+  min-playtime-seconds: 60       # a player must stay this long before being announced
+  batch-seconds: 10              # verified joins within this window go into one message
+  min-gap-seconds: 300           # minimum time between two announcements
+  reconnect-grace-seconds: 600   # a re-join within this time after leaving is not announced
+  rapid-join-limit: 3            # this many joins within rapid-window-seconds -> nick blocked
   rapid-window-seconds: 10
-  churn-join-limit: 5         # this many joins within churn-window-seconds -> nick blocked
+  churn-join-limit: 5            # this many joins within churn-window-seconds -> nick blocked
   churn-window-seconds: 60
-  block-seconds: 600          # how long a blocked nick is ignored
+  block-seconds: 600             # how long a blocked nick is ignored

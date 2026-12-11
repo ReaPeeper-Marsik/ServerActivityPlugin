@@ -59,9 +59,10 @@ import org.bukkit.scheduler.BukkitTask;
  *  - INFO:   server IP, version, peak players (today / all-time), TPS and RAM
  *
  * Optional join announcements go to a SECOND webhook (announce-webhook), with no mentions at all.
- * A player is announced only after staying online for min-playtime-seconds; rapid re-joins block
- * the nick temporarily. Any nickname is accepted (offline-mode, Bedrock/Geyser included) except for
- * a few characters that would break Discord's formatting.
+ * A player is announced only after staying online for min-playtime-seconds. Rapid re-joins block the
+ * nick temporarily, and a re-join within reconnect-grace-seconds of leaving is not announced at all.
+ * Any nickname is accepted (offline-mode, Bedrock/Geyser included) except for a few characters that
+ * would break Discord's formatting.
  *
  * Threading model:
  *  - Main thread: reads Bukkit state, owns all announcement state, builds immutable snapshots,
@@ -85,7 +86,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
     private static final String ADMIN_PERMISSION = "serveractivity.admin";
     private static final String HIDE_PERMISSION = "serveractivity.hide";
-    private static final String USER_AGENT = "ServerActivity/3.2.2 (Bukkit plugin)";
+    private static final String USER_AGENT = "ServerActivity/3.2.3 (Bukkit plugin)";
 
     private static final String DEFAULT_OFFLINE_TEXT = "Server is sleeping or offline";
     private static final String DEFAULT_OFFLINE_NOTE =
@@ -133,6 +134,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     private final Map<String, Session> sessions = new HashMap<>();          // lowercase name -> current join
     private final Map<String, Deque<Long>> joinHistory = new HashMap<>();   // lowercase name -> recent join times (millis)
     private final Map<String, Long> blockedUntil = new HashMap<>();         // lowercase name -> epoch millis
+    private final Map<String, Long> lastQuitAt = new HashMap<>();           // lowercase name -> epoch millis of last quit
     private final Set<String> pendingAnnounce = new LinkedHashSet<>();      // verified nicks waiting for the batch
     private long lastAnnounceAt = 0L;
     private long sessionCounter = 0L;
@@ -174,6 +176,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     private int annChurnLimit = 5;
     private int annChurnWindowSec = 60;
     private int annBlockSec = 600;
+    private int annReconnectGraceSec = 300;
 
     /** One join of one player. A check only counts if its session is still the current one. */
     private static final class Session {
@@ -380,6 +383,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         this.annChurnLimit = Math.max(2, getConfig().getInt("announce.churn-join-limit", 5));
         this.annChurnWindowSec = Math.max(1, getConfig().getInt("announce.churn-window-seconds", 60));
         this.annBlockSec = Math.max(0, getConfig().getInt("announce.block-seconds", 600));
+        this.annReconnectGraceSec = Math.max(0, getConfig().getInt("announce.reconnect-grace-seconds", 300));
         this.announceUrl = readAnnounceWebhook();
 
         loadZone();
@@ -569,6 +573,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         if (session != null && session.uuid.equals(player.getUniqueId())) {
             this.sessions.remove(key); // left before the minute was over: nothing to announce
         }
+        this.lastQuitAt.put(key, System.currentTimeMillis()); // used to recognise a quick re-join
     }
 
     private void scheduleInstantUpdate() {
@@ -584,8 +589,9 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     // ------------------------------------------------------------------ join announcements (main thread only)
 
     /**
-     * Called on every join. Blocks the nick if it joins too often, otherwise starts a new session:
-     * after min-playtime-seconds the session is checked and, if the player is still online, announced.
+     * Called on every join. Blocks the nick if it joins too often. A re-join within reconnect-grace-seconds
+     * of the last quit is not announced at all. Otherwise a new session starts: after min-playtime-seconds
+     * the session is checked and, if the player is still online, announced.
      */
     private void trackJoinForAnnouncement(Player player) {
         if (this.shuttingDown || !isEnabled() || !isValidWebhookUrl(this.announceUrl)) {
@@ -616,6 +622,11 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             getLogger().warning("Join announcements paused for '" + name + "' for " + this.annBlockSec
                     + "s: too many joins in a short time.");
             return;
+        }
+
+        Long quitAt = this.lastQuitAt.get(key);
+        if (quitAt != null && now - quitAt < this.annReconnectGraceSec * 1000L) {
+            return; // came back within the grace period: a reconnect, not a new arrival
         }
 
         long id = ++this.sessionCounter;
@@ -723,7 +734,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         return text;
     }
 
-    /** Removes expired blocks and old join records so the maps don't grow forever. Main thread. */
+    /** Removes expired blocks, old join records and old quit times so the maps don't grow forever. Main thread. */
     private void pruneAnnounceState() {
         long now = System.currentTimeMillis();
         this.blockedUntil.values().removeIf(until -> until <= now);
@@ -734,6 +745,8 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             }
         });
         this.joinHistory.values().removeIf(Deque::isEmpty);
+        long grace = this.annReconnectGraceSec * 1000L;
+        this.lastQuitAt.values().removeIf(quit -> now - quit >= grace);
     }
 
     /** Drops everything that is waiting to be announced (used when the announce channel is removed). */
