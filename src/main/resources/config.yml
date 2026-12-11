@@ -42,3 +42,15 @@ announce:
   churn-join-limit: 5            # this many joins within churn-window-seconds -> nick blocked
   churn-window-seconds: 60
   block-seconds: 600             # how long a blocked nick is ignored
+
+# UltimateAirdrops: announce spawned airdrops to the announce channel (uses announce-webhook).
+# Read on server start: change it, then restart the server.
+airdrop-announce: true
+
+# Airdrop names by their UltimateAirdrops ID (as printed in the console log).
+airdrop-names:
+  "1": "Common"
+  "2": "Rare"
+  "3": "Epic"
+  "4": "Legendary"
+  "5": "Sphere"

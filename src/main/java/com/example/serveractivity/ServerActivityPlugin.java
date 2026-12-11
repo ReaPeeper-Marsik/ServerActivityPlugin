@@ -36,8 +36,14 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.logging.Level;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.LoggerContext;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
 import org.bukkit.Bukkit;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
@@ -61,8 +67,7 @@ import org.bukkit.scheduler.BukkitTask;
  * Optional join announcements go to a SECOND webhook (announce-webhook), with no mentions at all.
  * A player is announced only after staying online for min-playtime-seconds. Rapid re-joins block the
  * nick temporarily, and a re-join within reconnect-grace-seconds of leaving is not announced at all.
- * Any nickname is accepted (offline-mode, Bedrock/Geyser included) except for a few characters that
- * would break Discord's formatting.
+ * Optional airdrop announcements are picked up from the console log (UltimateAirdrops).
  *
  * Threading model:
  *  - Main thread: reads Bukkit state, owns all announcement state, builds immutable snapshots,
@@ -70,8 +75,8 @@ import org.bukkit.scheduler.BukkitTask;
  *  - Worker thread ("ServerActivity-Discord"): the ONLY place that sends/edits the two Discord
  *    cards and the only writer of their message IDs. Requests are strictly serialized, pending
  *    updates are coalesced.
- *  - Join announcements are sent via the HTTP client's own async path (not the worker thread), so
- *    a slow or failing announcement never delays a card update.
+ *  - Join and airdrop announcements are sent via the HTTP client's own async path (not the worker
+ *    thread), so a slow or failing announcement never delays a card update.
  *  - On shutdown the worker is stopped first, then both offline cards are sent in parallel.
  *  - Bukkit config is touched only from the main thread.
  *
@@ -86,7 +91,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
     private static final String ADMIN_PERMISSION = "serveractivity.admin";
     private static final String HIDE_PERMISSION = "serveractivity.hide";
-    private static final String USER_AGENT = "ServerActivity/3.2.3 (Bukkit plugin)";
+    private static final String USER_AGENT = "ServerActivity/3.2.4 (Bukkit plugin)";
 
     private static final String DEFAULT_OFFLINE_TEXT = "Server is sleeping or offline";
     private static final String DEFAULT_OFFLINE_NOTE =
@@ -113,6 +118,9 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     // Characters that would break Discord formatting; anything else is kept, so offline-mode and
     // Bedrock/Geyser nicknames still get announced. No mention risk: allowed_mentions.parse is always empty.
     private static final Pattern UNSAFE_NAME_CHARS = Pattern.compile("[`\\\\\\r\\n]");
+    // UltimateAirdrops console line, e.g. "[UltimateAirdrops] Airdrop with ID 4 has been succesfully summoned at ..."
+    private static final Pattern AIRDROP_SPAWN_LOG =
+            Pattern.compile("Airdrop with ID (\\d+) has been succ\\w+ summoned");
 
     /** Which of the two Discord messages a request is about. */
     private enum Target { STATUS, INFO }
@@ -125,6 +133,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     private BukkitTask eventDebounceTask;                // main thread only
     private BukkitTask startupTask;                      // main thread only
     private BukkitTask announceTask;                     // main thread only
+    private AirdropLogAppender airdropLogAppender;       // main thread only
     private String lastKey;                              // main thread only
     private String lastInfoKey;                          // main thread only
     private ZoneId zone = ZoneId.systemDefault();        // main thread only
@@ -176,7 +185,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     private int annChurnLimit = 5;
     private int annChurnWindowSec = 60;
     private int annBlockSec = 600;
-    private int annReconnectGraceSec = 300;
+    private int annReconnectGraceSec = 600;
 
     /** One join of one player. A check only counts if its session is still the current one. */
     private static final class Session {
@@ -228,6 +237,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         this.infoMessageId = loadMessageId(Target.INFO);
 
         Bukkit.getPluginManager().registerEvents(this, this);
+        attachAirdropLogListener();
 
         if (getCommand("activity") != null) {
             getCommand("activity").setExecutor(this);
@@ -245,6 +255,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     public void onDisable() {
         final long deadline = System.currentTimeMillis() + SHUTDOWN_BUDGET_MILLIS;
         this.shuttingDown = true;
+        detachAirdropLogListener();
         cancelBukkitTasks();
         if (this.heartbeatFuture != null) {
             this.heartbeatFuture.cancel(false);
@@ -383,7 +394,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         this.annChurnLimit = Math.max(2, getConfig().getInt("announce.churn-join-limit", 5));
         this.annChurnWindowSec = Math.max(1, getConfig().getInt("announce.churn-window-seconds", 60));
         this.annBlockSec = Math.max(0, getConfig().getInt("announce.block-seconds", 600));
-        this.annReconnectGraceSec = Math.max(0, getConfig().getInt("announce.reconnect-grace-seconds", 300));
+        this.annReconnectGraceSec = Math.max(0, getConfig().getInt("announce.reconnect-grace-seconds", 600));
         this.announceUrl = readAnnounceWebhook();
 
         loadZone();
@@ -759,6 +770,86 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         }
     }
 
+    // ------------------------------------------------------------------ airdrop spawn announcements (UltimateAirdrops)
+
+    /** Watches the server console for UltimateAirdrops' spawn line. Config is read on enable only. */
+    private void attachAirdropLogListener() {
+        if (!getConfig().getBoolean("airdrop-announce", true)) {
+            return;
+        }
+        try {
+            LoggerContext ctx = (LoggerContext) LogManager.getContext(false);
+            AirdropLogAppender appender = new AirdropLogAppender(this);
+            appender.start();
+            ctx.getConfiguration().getRootLogger().addAppender(appender, null, null);
+            ctx.updateLoggers();
+            this.airdropLogAppender = appender;
+        } catch (RuntimeException e) {
+            getLogger().warning("Airdrop announcements are disabled: could not attach to the console log: " + e);
+        }
+    }
+
+    private void detachAirdropLogListener() {
+        AirdropLogAppender appender = this.airdropLogAppender;
+        if (appender == null) {
+            return;
+        }
+        this.airdropLogAppender = null;
+        try {
+            LoggerContext ctx = (LoggerContext) LogManager.getContext(false);
+            ctx.getConfiguration().getRootLogger().removeAppender(appender.getName());
+            ctx.updateLoggers();
+        } catch (RuntimeException ignored) {
+        }
+        appender.stop();
+    }
+
+    /** Called from the logging thread: only hands the work over to the main thread. */
+    private void onAirdropLog(int airdropId) {
+        try {
+            Bukkit.getScheduler().runTask(this, () -> announceAirdrop(airdropId));
+        } catch (RuntimeException ignored) {
+            // plugin is disabling: nothing to announce
+        }
+    }
+
+    /** Main thread. Sends "`Legendary` airdrop has spawned" to the announce channel. */
+    private void announceAirdrop(int airdropId) {
+        if (this.shuttingDown || !isValidWebhookUrl(this.announceUrl)) {
+            return;
+        }
+        String name = getConfig().getString("airdrop-names." + airdropId, "");
+        name = name == null ? "" : UNSAFE_NAME_CHARS.matcher(name.trim()).replaceAll("");
+        String text = name.isEmpty()
+                ? "Airdrop #" + airdropId + " has spawned"
+                : "`" + name + "` airdrop has spawned";
+        postAnnouncement(this.announceUrl, text, true);
+    }
+
+    /** Receives every console line and picks out the airdrop spawn messages. Runs on any thread. */
+    private static final class AirdropLogAppender extends AbstractAppender {
+        private final ServerActivityPlugin plugin;
+
+        AirdropLogAppender(ServerActivityPlugin plugin) {
+            super("ServerActivityAirdrop", null, null, true, Property.EMPTY_ARRAY);
+            this.plugin = plugin;
+        }
+
+        @Override
+        public void append(LogEvent event) {
+            if (event == null || event.getMessage() == null || !plugin.isEnabled()) {
+                return;
+            }
+            Matcher m = AIRDROP_SPAWN_LOG.matcher(event.getMessage().getFormattedMessage());
+            if (m.find()) {
+                try {
+                    plugin.onAirdropLog(Integer.parseInt(m.group(1)));
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
+    }
+
     /**
      * Sends one announcement, fully async (never blocks the card-update worker thread).
      * On a transient failure (429 or a network error) it is retried once after a short delay.
@@ -888,6 +979,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             sender.sendMessage("\u00a77Server IP: " + (this.serverIp.isEmpty() ? "not set" : this.serverIp) + ".");
             sender.sendMessage("\u00a77Info card: " + (this.infoEnabled ? "on" : "off") + ".");
             sender.sendMessage("\u00a77Join announcements: " + (isValidWebhookUrl(this.announceUrl) ? "on" : "off") + ".");
+            sender.sendMessage("\u00a77Airdrop announcements: the on/off switch is read on server start only.");
             if (isValidWebhookUrl(this.webhookUrl)) {
                 tickStatus(true);
                 sender.sendMessage("\u00a7aConfig reloaded, status cards update queued.");
