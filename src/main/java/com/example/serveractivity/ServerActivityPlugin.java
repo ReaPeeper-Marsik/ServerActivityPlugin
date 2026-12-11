@@ -58,14 +58,19 @@ import org.bukkit.scheduler.BukkitTask;
  *  - STATUS: online/offline, players, banner
  *  - INFO:   server IP, version, peak players (today / all-time), TPS and RAM
  *
- * Optional join announcements go to a SECOND webhook (announce-webhook). A player is announced
- * only after staying online for min-playtime-seconds; rapid re-joins block the nick temporarily.
+ * Optional join announcements go to a SECOND webhook (announce-webhook), with no mentions at all.
+ * A player is announced only after staying online for min-playtime-seconds; rapid re-joins block
+ * the nick temporarily. Any nickname is accepted (offline-mode, Bedrock/Geyser included) except for
+ * a few characters that would break Discord's formatting.
  *
  * Threading model:
  *  - Main thread: reads Bukkit state, owns all announcement state, builds immutable snapshots,
  *    hands them to the worker.
- *  - Worker thread ("ServerActivity-Discord"): the ONLY place that talks to Discord and the only
- *    writer of the message IDs. Requests are strictly serialized, pending updates are coalesced.
+ *  - Worker thread ("ServerActivity-Discord"): the ONLY place that sends/edits the two Discord
+ *    cards and the only writer of their message IDs. Requests are strictly serialized, pending
+ *    updates are coalesced.
+ *  - Join announcements are sent via the HTTP client's own async path (not the worker thread), so
+ *    a slow or failing announcement never delays a card update.
  *  - On shutdown the worker is stopped first, then both offline cards are sent in parallel.
  *  - Bukkit config is touched only from the main thread.
  *
@@ -80,7 +85,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
     private static final String ADMIN_PERMISSION = "serveractivity.admin";
     private static final String HIDE_PERMISSION = "serveractivity.hide";
-    private static final String USER_AGENT = "ServerActivity/3.2.0 (Bukkit plugin)";
+    private static final String USER_AGENT = "ServerActivity/3.2.2 (Bukkit plugin)";
 
     private static final String DEFAULT_OFFLINE_TEXT = "Server is sleeping or offline";
     private static final String DEFAULT_OFFLINE_NOTE =
@@ -91,8 +96,10 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     private static final int MAX_ANNOUNCE_LIST_CHARS = 1500;  // message content limit is 2000
     private static final int MAX_IMAGE_URL_LENGTH = 2048;
     private static final int MAX_SERVER_IP_LENGTH = 100;
+    private static final int MAX_NAME_CHARS = 32;
     private static final double BYTES_PER_GB = 1024.0 * 1024.0 * 1024.0;
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(10);
+    private static final Duration ANNOUNCE_TIMEOUT = Duration.ofSeconds(5);
     private static final Duration SHUTDOWN_TIMEOUT = Duration.ofSeconds(2);
     private static final long SHUTDOWN_BUDGET_MILLIS = 3500L; // total time onDisable() may block the main thread
     private static final long NO_DEADLINE = Long.MAX_VALUE;
@@ -102,8 +109,9 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     private static final Pattern DIGITS = Pattern.compile("\\d+");
     // host or IPv4, optional :port. Letters, digits, dots and hyphens only -> safe to put into the card.
     private static final Pattern SERVER_IP_PATTERN = Pattern.compile("^[A-Za-z0-9][A-Za-z0-9.-]*(?::\\d{1,5})?$");
-    // Minecraft nicknames. Anything else is never put into a Discord message.
-    private static final Pattern MC_NAME_PATTERN = Pattern.compile("^[A-Za-z0-9_]{1,16}$");
+    // Characters that would break Discord formatting; anything else is kept, so offline-mode and
+    // Bedrock/Geyser nicknames still get announced. No mention risk: allowed_mentions.parse is always empty.
+    private static final Pattern UNSAFE_NAME_CHARS = Pattern.compile("[`\\\\\\r\\n]");
 
     /** Which of the two Discord messages a request is about. */
     private enum Target { STATUS, INFO }
@@ -673,8 +681,10 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
         List<String> names = new ArrayList<>();
         for (String name : this.pendingAnnounce) {
-            if (MC_NAME_PATTERN.matcher(name).matches()) {
+            if (!name.isEmpty() && name.length() <= MAX_NAME_CHARS && !UNSAFE_NAME_CHARS.matcher(name).find()) {
                 names.add(name);
+            } else {
+                getLogger().warning("Skipped a join announcement for a name with unsupported characters: " + name);
             }
         }
         this.pendingAnnounce.clear();
@@ -684,42 +694,34 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
         this.lastAnnounceAt = now;
         String text = buildAnnounceText(names);
-        String url = this.announceUrl;
-        ScheduledThreadPoolExecutor w = this.worker;
-        if (w == null) {
-            return;
-        }
-        try {
-            w.execute(() -> postAnnouncement(url, text));
-        } catch (RejectedExecutionException ignored) {
-        }
+        postAnnouncement(this.announceUrl, text, true);
     }
 
     private static long millisToTicks(long millis) {
         return Math.max(1L, (millis + 49L) / 50L);
     }
 
-    /** "`X` joined the server" or "Players joined: `A`, `B`" (with "and N more" if the list is too long). */
-private static String buildAnnounceText(List<String> names) {
-    if (names.size() == 1) {
-        return "`" + names.get(0) + "` joined the server";
-    }
-    StringBuilder list = new StringBuilder();
-    int shown = 0;
-    for (String name : names) {
-        String part = (shown == 0 ? "" : ", ") + "`" + name + "`";
-        if (list.length() + part.length() > MAX_ANNOUNCE_LIST_CHARS) {
-            break;
+    /** "`X` joined the server" or "Players joined: `A`, `B`" (with "and N more" if the list is too long). No mentions at all. */
+    private static String buildAnnounceText(List<String> names) {
+        if (names.size() == 1) {
+            return "`" + names.get(0) + "` joined the server";
         }
-        list.append(part);
-        shown++;
+        StringBuilder list = new StringBuilder();
+        int shown = 0;
+        for (String name : names) {
+            String part = (shown == 0 ? "" : ", ") + "`" + name + "`";
+            if (list.length() + part.length() > MAX_ANNOUNCE_LIST_CHARS) {
+                break;
+            }
+            list.append(part);
+            shown++;
+        }
+        String text = "Players joined: " + list;
+        if (shown < names.size()) {
+            text += " and " + (names.size() - shown) + " more";
+        }
+        return text;
     }
-    String text = "Players joined: " + list;
-    if (shown < names.size()) {
-        text += " and " + (names.size() - shown) + " more";
-    }
-    return text;
-}
 
     /** Removes expired blocks and old join records so the maps don't grow forever. Main thread. */
     private void pruneAnnounceState() {
@@ -744,8 +746,11 @@ private static String buildAnnounceText(List<String> names) {
         }
     }
 
-    /** Runs on the worker thread: one POST with a single @here mention allowed. */
-    private void postAnnouncement(String url, String text) {
+    /**
+     * Sends one announcement, fully async (never blocks the card-update worker thread).
+     * On a transient failure (429 or a network error) it is retried once after a short delay.
+     */
+    private void postAnnouncement(String url, String text, boolean allowRetry) {
         if (this.httpClient == null || !isValidWebhookUrl(url)) {
             return;
         }
@@ -756,20 +761,58 @@ private static String buildAnnounceText(List<String> names) {
         root.addProperty("content", text);
         root.add("allowed_mentions", allowedMentions);
 
+        HttpRequest req;
         try {
-            HttpResponse<String> resp = this.httpClient.send(
-                    request("POST", createUri(url), root.toString(), REQUEST_TIMEOUT),
-                    HttpResponse.BodyHandlers.ofString());
-            int code = resp.statusCode();
-            if (code < 200 || code >= 300) {
-                String body = resp.body() == null ? "" : resp.body();
-                getLogger().warning("Join announcement failed: HTTP " + code + " "
-                        + body.substring(0, Math.min(body.length(), 200)));
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt(); // only happens while stopping
-        } catch (IOException | RuntimeException e) {
-            getLogger().warning("Join announcement request failed: " + e);
+            req = request("POST", createUri(url), root.toString(), ANNOUNCE_TIMEOUT);
+        } catch (RuntimeException e) {
+            getLogger().warning("Join announcement request could not be built: " + e);
+            return;
+        }
+
+        this.httpClient.sendAsync(req, HttpResponse.BodyHandlers.ofString())
+                .whenComplete((resp, err) -> {
+                    if (this.shuttingDown) {
+                        return;
+                    }
+                    if (err != null) {
+                        if (allowRetry) {
+                            scheduleAnnounceRetry(url, text, 2000L);
+                        } else {
+                            getLogger().warning("Join announcement request failed: " + err);
+                        }
+                        return;
+                    }
+                    int code = resp.statusCode();
+                    if (code >= 200 && code < 300) {
+                        return;
+                    }
+                    if (code == 429 && allowRetry) {
+                        scheduleAnnounceRetry(url, text, announceRetryDelayMillis(resp));
+                        return;
+                    }
+                    String body = resp.body() == null ? "" : resp.body();
+                    getLogger().warning("Join announcement failed: HTTP " + code + " "
+                            + body.substring(0, Math.min(body.length(), 200)));
+                });
+    }
+
+    private void scheduleAnnounceRetry(String url, String text, long delayMillis) {
+        ScheduledThreadPoolExecutor w = this.worker;
+        if (w == null || this.shuttingDown) {
+            return;
+        }
+        try {
+            w.schedule(() -> postAnnouncement(url, text, false), delayMillis, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException ignored) {
+        }
+    }
+
+    private static long announceRetryDelayMillis(HttpResponse<String> response) {
+        try {
+            String header = response.headers().firstValue("Retry-After").orElse("2");
+            return Math.min(10_000L, Math.max(500L, (long) (Double.parseDouble(header.trim()) * 1000)));
+        } catch (NumberFormatException e) {
+            return 2000L;
         }
     }
 
@@ -889,7 +932,7 @@ private static String buildAnnounceText(List<String> names) {
     }
 
     /** /activity ann               -> show whether join announcements are on
-     *  /activity ann <webhook>     -> save the #general webhook (console only, the URL contains a secret)
+     *  /activity ann <webhook>     -> save the announcement channel's webhook (console only, the URL contains a secret)
      *  /activity ann clear         -> turn announcements off and remove the webhook */
     private boolean handleAnnCommand(CommandSender sender, String label, String[] args) {
         if (args.length == 1) {

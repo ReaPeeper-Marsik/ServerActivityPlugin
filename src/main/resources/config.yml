@@ -29,7 +29,7 @@ banners:
   online: "https://i.postimg.cc/xd6rmjJF/Server-Is-Online.jpg"
   offline: "https://i.postimg.cc/SKg09QYJ/Server-Is-Offline.jpg"
 
-# Join announcements (@here) to a separate channel, e.g. #general.
+# Join announcements to a separate channel, e.g. #general. No pings, no mentions.
 # Set it from the console: /activity ann <webhook>   Turn off: /activity ann clear
 announce-webhook: ""
 announce:
