@@ -699,10 +699,10 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         return Math.max(1L, (millis + 49L) / 50L);
     }
 
-    /** "@here `X` joined the server" or "@here Players joined: `A`, `B`" (with "and N more" if the list is too long). */
+    /** "`X` joined the server" or "Players joined: `A`, `B`" (with "and N more" if the list is too long). */
 private static String buildAnnounceText(List<String> names) {
     if (names.size() == 1) {
-        return "@here `" + names.get(0) + "` joined the server";
+        return "`" + names.get(0) + "` joined the server";
     }
     StringBuilder list = new StringBuilder();
     int shown = 0;
@@ -714,7 +714,7 @@ private static String buildAnnounceText(List<String> names) {
         list.append(part);
         shown++;
     }
-    String text = "@here Players joined: " + list;
+    String text = "Players joined: " + list;
     if (shown < names.size()) {
         text += " and " + (names.size() - shown) + " more";
     }
@@ -749,10 +749,8 @@ private static String buildAnnounceText(List<String> names) {
         if (this.httpClient == null || !isValidWebhookUrl(url)) {
             return;
         }
-        JsonArray parse = new JsonArray();
-        parse.add("everyone"); // "everyone" also covers @here
         JsonObject allowedMentions = new JsonObject();
-        allowedMentions.add("parse", parse);
+        allowedMentions.add("parse", new JsonArray()); // no mentions at all: nobody gets pinged
 
         JsonObject root = new JsonObject();
         root.addProperty("content", text);
