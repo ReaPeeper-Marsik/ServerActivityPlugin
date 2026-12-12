@@ -5,8 +5,11 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import java.io.IOException;
+import java.net.ConnectException;
 import java.net.URI;
+import java.net.UnknownHostException;
 import java.net.http.HttpClient;
+import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
@@ -28,6 +31,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -76,7 +80,8 @@ import org.bukkit.scheduler.BukkitTask;
  *    cards and the only writer of their message IDs. Requests are strictly serialized, pending
  *    updates are coalesced.
  *  - Join and airdrop announcements are sent via the HTTP client's own async path (not the worker
- *    thread), so a slow or failing announcement never delays a card update.
+ *    thread), so a slow or failing announcement never delays a card update. An announcement is only
+ *    re-sent when Discord has certainly not posted it (HTTP 429 or no connection), never after a timeout.
  *  - On shutdown the worker is stopped first, then both offline cards are sent in parallel.
  *  - Bukkit config is touched only from the main thread.
  *
@@ -91,11 +96,15 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
     private static final String ADMIN_PERMISSION = "serveractivity.admin";
     private static final String HIDE_PERMISSION = "serveractivity.hide";
-    private static final String USER_AGENT = "ServerActivity/3.2.5 (Bukkit plugin)";
+    private static final String USER_AGENT = "ServerActivity/3.2.6 (Bukkit plugin)";
 
     private static final String DEFAULT_OFFLINE_TEXT = "Server is sleeping or offline";
     private static final String DEFAULT_OFFLINE_NOTE =
             "Join the server to wake it up. Status data may be inaccurate.";
+
+    // Used when config.yml has no "airdrop-names" section (e.g. an old config after an update).
+    private static final Map<Integer, String> DEFAULT_AIRDROP_NAMES = Map.of(
+            1, "Common", 2, "Rare", 3, "Epic", 4, "Legendary", 5, "Sphere");
 
     private static final long JOIN_QUIT_DEBOUNCE_TICKS = 40L; // 2s: gives vanish plugins time to hide a joining player
     private static final int MAX_LIST_CHARS = 3500;           // embed description limit is 4096
@@ -105,7 +114,7 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
     private static final int MAX_NAME_CHARS = 32;
     private static final double BYTES_PER_GB = 1024.0 * 1024.0 * 1024.0;
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(10);
-    private static final Duration ANNOUNCE_TIMEOUT = Duration.ofSeconds(5);
+    private static final Duration ANNOUNCE_TIMEOUT = Duration.ofSeconds(10);
     private static final Duration SHUTDOWN_TIMEOUT = Duration.ofSeconds(2);
     private static final long SHUTDOWN_BUDGET_MILLIS = 3500L; // total time onDisable() may block the main thread
     private static final long NO_DEADLINE = Long.MAX_VALUE;
@@ -819,7 +828,10 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
             return;
         }
         String name = getConfig().getString("airdrop-names." + airdropId, "");
-        name = name == null ? "" : UNSAFE_NAME_CHARS.matcher(name.trim()).replaceAll("");
+        if (name == null || name.isBlank()) {
+            name = DEFAULT_AIRDROP_NAMES.getOrDefault(airdropId, ""); // old config without the section
+        }
+        name = UNSAFE_NAME_CHARS.matcher(name.trim()).replaceAll("");
         String where = " at " + Math.round(parseCoord(x)) + ", " + Math.round(parseCoord(y)) + ", " + Math.round(parseCoord(z));
         String text = name.isEmpty()
                 ? "Airdrop #" + airdropId + " has spawned" + where
@@ -861,7 +873,9 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
     /**
      * Sends one announcement, fully async (never blocks the card-update worker thread).
-     * On a transient failure (429 or a network error) it is retried once after a short delay.
+     * It is re-sent once ONLY when Discord has certainly not posted it: HTTP 429, or the connection could
+     * not be opened at all. A timeout after the request was sent is NOT retried, because the message may
+     * already be posted and a retry would show it twice.
      */
     private void postAnnouncement(String url, String text, boolean allowRetry) {
         if (this.httpClient == null || !isValidWebhookUrl(url)) {
@@ -876,9 +890,9 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
 
         HttpRequest req;
         try {
-            req = request("POST", createUri(url), root.toString(), ANNOUNCE_TIMEOUT);
+            req = request("POST", announceUri(url), root.toString(), ANNOUNCE_TIMEOUT);
         } catch (RuntimeException e) {
-            getLogger().warning("Join announcement request could not be built: " + e);
+            getLogger().warning("Announcement request could not be built: " + e);
             return;
         }
 
@@ -888,10 +902,12 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
                         return;
                     }
                     if (err != null) {
-                        if (allowRetry) {
+                        Throwable cause = unwrap(err);
+                        if (allowRetry && requestNeverSent(cause)) {
+                            getLogger().info("Announcement could not connect, retrying once: " + cause);
                             scheduleAnnounceRetry(url, text, 2000L);
                         } else {
-                            getLogger().warning("Join announcement request failed: " + err);
+                            getLogger().warning("Announcement request failed (not retried): " + cause);
                         }
                         return;
                     }
@@ -900,11 +916,13 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
                         return;
                     }
                     if (code == 429 && allowRetry) {
-                        scheduleAnnounceRetry(url, text, announceRetryDelayMillis(resp));
+                        long delay = announceRetryDelayMillis(resp);
+                        getLogger().info("Announcement rate limited by Discord, retrying once in " + delay + " ms");
+                        scheduleAnnounceRetry(url, text, delay);
                         return;
                     }
                     String body = resp.body() == null ? "" : resp.body();
-                    getLogger().warning("Join announcement failed: HTTP " + code + " "
+                    getLogger().warning("Announcement failed: HTTP " + code + " "
                             + body.substring(0, Math.min(body.length(), 200)));
                 });
     }
@@ -927,6 +945,21 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         } catch (NumberFormatException e) {
             return 2000L;
         }
+    }
+
+    private static Throwable unwrap(Throwable err) {
+        Throwable t = err;
+        while (t instanceof CompletionException && t.getCause() != null) {
+            t = t.getCause();
+        }
+        return t;
+    }
+
+    /** True when the request certainly never reached Discord, so sending it again cannot create a duplicate. */
+    private static boolean requestNeverSent(Throwable t) {
+        return t instanceof ConnectException
+                || t instanceof HttpConnectTimeoutException
+                || t instanceof UnknownHostException;
     }
 
     // ------------------------------------------------------------------ visibility
@@ -1540,6 +1573,12 @@ public class ServerActivityPlugin extends JavaPlugin implements Listener, Comman
         String[] parts = splitUrl(webhookUrl);
         String query = "?" + (parts[1].isEmpty() ? "" : parts[1] + "&") + "wait=true";
         return URI.create(parts[0] + query);
+    }
+
+    /** Announcements do not need Discord's response body, so no "wait=true": Discord answers right away. Keeps ?thread_id=... */
+    private static URI announceUri(String webhookUrl) {
+        String[] parts = splitUrl(webhookUrl);
+        return URI.create(parts[1].isEmpty() ? parts[0] : parts[0] + "?" + parts[1]);
     }
 
     private String buildStatusJson(Status status) {

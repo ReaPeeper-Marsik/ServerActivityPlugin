@@ -48,6 +48,7 @@ announce:
 airdrop-announce: true
 
 # Airdrop names by their UltimateAirdrops ID (as printed in the console log).
+# If this section is missing, the plugin uses these same built-in names (1-5).
 airdrop-names:
   "1": "Common"
   "2": "Rare"
